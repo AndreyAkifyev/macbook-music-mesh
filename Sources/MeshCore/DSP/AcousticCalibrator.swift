@@ -37,19 +37,31 @@ public struct SweepTrialMeasurement: Equatable, Sendable {
     public let trialRmsDbFS: Double
     /// `true` when `psrScore >= minPSR` and the delay estimate is finite.
     public let isValid: Bool
+    /// Arrival delay (ms) of the global maximum GCC-PHAT peak before first-arrival lookback.
+    public let globalMaxDelayMs: Double
+    /// Peak-to-Sidelobe Ratio of the global maximum GCC-PHAT peak before first-arrival lookback.
+    public let globalMaxPSR: Double
+    /// `true` if first-arrival lookback selected an earlier peak than the global maximum.
+    public let usedFirstArrivalLookback: Bool
 
     public init(
         arrivalDelayMs: Double,
         psrScore: Double,
         snrDb: Double,
         trialRmsDbFS: Double,
-        isValid: Bool
+        isValid: Bool,
+        globalMaxDelayMs: Double = 0.0,
+        globalMaxPSR: Double = 0.0,
+        usedFirstArrivalLookback: Bool = false
     ) {
         self.arrivalDelayMs = arrivalDelayMs
         self.psrScore = psrScore
         self.snrDb = snrDb
         self.trialRmsDbFS = trialRmsDbFS
         self.isValid = isValid
+        self.globalMaxDelayMs = globalMaxDelayMs
+        self.globalMaxPSR = globalMaxPSR
+        self.usedFirstArrivalLookback = usedFirstArrivalLookback
     }
 }
 
@@ -549,12 +561,19 @@ public enum AcousticCalibrator {
         let safeMinPSR = minPSR.isFinite ? minPSR : 7.5
         let isValid = psrScore.isFinite && psrScore >= safeMinPSR && arrivalDelayMs.isFinite
 
+        let globalMaxDelayMs = (Double(maxLag) - expectedOffsetSamples) * 1000.0 / sr
+        let globalMaxPSR = maxVal / noiseStd
+        let usedFirstArrivalLookback = (chosenLag != maxLag)
+
         return SweepTrialMeasurement(
             arrivalDelayMs: arrivalDelayMs.isFinite ? arrivalDelayMs : 0.0,
             psrScore: psrScore.isFinite ? psrScore : 0.0,
             snrDb: snrDb.isFinite ? snrDb : 0.0,
             trialRmsDbFS: trialRmsDbFS,
-            isValid: isValid
+            isValid: isValid,
+            globalMaxDelayMs: globalMaxDelayMs.isFinite ? globalMaxDelayMs : 0.0,
+            globalMaxPSR: globalMaxPSR.isFinite ? globalMaxPSR : 0.0,
+            usedFirstArrivalLookback: usedFirstArrivalLookback
         )
     }
 

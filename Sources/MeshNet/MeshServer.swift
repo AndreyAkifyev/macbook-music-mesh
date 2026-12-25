@@ -251,6 +251,7 @@ public final class MeshServer: @unchecked Sendable {
             let udpParams = NWParameters.udp
             udpParams.includePeerToPeer = true
             udpParams.allowLocalEndpointReuse = true
+            udpParams.serviceClass = .interactiveVoice
 
             let newUDPListener: NWListener
             if udpPort == 0 {
@@ -308,6 +309,7 @@ public final class MeshServer: @unchecked Sendable {
             let tcpParams = NWParameters(tls: nil, tcp: tcpOptions)
             tcpParams.includePeerToPeer = true
             tcpParams.allowLocalEndpointReuse = true
+            tcpParams.serviceClass = .interactiveVideo
 
             let newTCPListener: NWListener
             if tcpPort == 0 {

@@ -550,6 +550,13 @@ struct ClientView: View {
                     Spacer()
                 }
 
+                Toggle("Приоритет AWDL (напрямую без роутера)", isOn: $coordinator.preferAWDL)
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .help("Подключаться напрямую к MacBook Мастера по Apple AWDL (как AirDrop) в обход Wi-Fi роутера; при недоступности автоматически переключится на Wi-Fi")
+
                 if coordinator.discoveredMasters.isEmpty {
                     VStack(spacing: 8) {
                         Image(systemName: "dot.radiowaves.left.and.right")
@@ -579,21 +586,50 @@ struct ClientView: View {
                                         .foregroundColor(.accentColor)
                                 }
 
-                                VStack(alignment: .leading, spacing: 2) {
+                                VStack(alignment: .leading, spacing: 3) {
                                     Text(master.name)
                                         .font(.subheadline.weight(.semibold))
-                                    Text("Bonjour / AWDL · готов к подключению")
-                                        .font(.caption)
-                                        .foregroundColor(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                    HStack(spacing: 6) {
+                                        if master.hasAWDL {
+                                            Text("AWDL")
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundColor(.purple)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1.5)
+                                                .background(
+                                                    Capsule()
+                                                        .fill(Color.purple.opacity(0.15))
+                                                )
+                                                .overlay(
+                                                    Capsule()
+                                                        .stroke(Color.purple.opacity(0.32), lineWidth: 0.75)
+                                                )
+                                                .fixedSize()
+                                            Text("Напрямую · готов к подключению")
+                                                .font(.caption)
+                                                .foregroundColor(.secondary)
+                                                .lineLimit(1)
+                                                .truncationMode(.tail)
+                                        } else {
+                                            Text("Bonjour / AWDL · готов к подключению")
+                                                .font(.caption)
+                                                .foregroundColor(.secondary)
+                                                .lineLimit(1)
+                                                .truncationMode(.tail)
+                                        }
+                                    }
                                 }
 
-                                Spacer()
+                                Spacer(minLength: 4)
 
                                 Button("Подключиться") {
                                     coordinator.connectToMaster(master)
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .controlSize(.regular)
+                                .fixedSize()
                             }
                             .padding(12)
                             .background(

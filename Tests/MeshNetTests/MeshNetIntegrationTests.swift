@@ -1093,4 +1093,300 @@ struct MeshNetIntegrationTests {
         }
         #expect(gotPostReconnect)
     }
+
+    @Test("12. DiscoveredMaster.hasAWDL defaults to false when awdlInterface is nil")
+    func discoveredMasterAWDLDefaults() {
+        let endpoint = NWEndpoint.service(
+            name: "Master Pro",
+            type: AudioConstants.bonjourServiceType,
+            domain: "local.",
+            interface: nil
+        )
+        let defaultMaster = DiscoveredMaster(
+            id: "Master Pro._meshaudio._tcp.local.",
+            name: "Master Pro",
+            endpoint: endpoint
+        )
+        #expect(defaultMaster.awdlInterface == nil)
+        #expect(defaultMaster.hasAWDL == false)
+        #expect(defaultMaster.target == .bonjour(
+            name: "Master Pro",
+            type: AudioConstants.bonjourServiceType,
+            domain: "local."
+        ))
+
+        let explicitNilMaster = DiscoveredMaster(
+            id: "Master Pro._meshaudio._tcp.local.",
+            name: "Master Pro",
+            endpoint: endpoint,
+            masterId: UUID(),
+            udpPort: 50000,
+            awdlInterface: nil
+        )
+        #expect(explicitNilMaster.awdlInterface == nil)
+        #expect(explicitNilMaster.hasAWDL == false)
+    }
+
+    @Test("13. MeshClient.preferAWDL defaults to true, toggles cleanly, and connects with default preferredInterface")
+    func clientPreferAWDLPropertyAndLocalhostConnect() async throws {
+        let master = PeerIdentity(
+            name: "Master AWDL Toggle",
+            deviceClass: .macBookPro,
+            modelIdentifier: "Mac16,6",
+            isMaster: true
+        )
+        let clientIdentity = PeerIdentity(
+            name: "Air AWDL Toggle",
+            deviceClass: .macBookAir,
+            modelIdentifier: "Mac15,12",
+            isMaster: false
+        )
+
+        let server = MeshServer()
+        let client = MeshClient(localIdentity: clientIdentity)
+        defer {
+            client.disconnect()
+            server.stop()
+        }
+
+        #expect(MeshClient.awdlHandshakeTimeoutSeconds == 4.0)
+        #expect(client.preferAWDL == true)
+
+        client.preferAWDL = false
+        #expect(client.preferAWDL == false)
+
+        client.preferAWDL = true
+        #expect(client.preferAWDL == true)
+
+        let ports = try await server.start(
+            masterIdentity: master,
+            tcpPort: 0,
+            udpPort: 0,
+            advertiseBonjour: false
+        )
+
+        // Verify backward-compatible `connect(to:)` and explicit `preferredInterface: nil`.
+        client.connect(to: .hostPort(host: "127.0.0.1", port: ports.tcpPort))
+        let connectedDefault = await waitUntil(timeoutSeconds: 5.0) {
+            client.state == .connected(master)
+        }
+        #expect(connectedDefault)
+
+        client.disconnect()
+        let disconnected = await waitUntil(timeoutSeconds: 3.0) {
+            client.state == .disconnected
+        }
+        #expect(disconnected)
+
+        client.preferAWDL = false
+        client.connect(to: .hostPort(host: "127.0.0.1", port: ports.tcpPort), preferredInterface: nil)
+        let connectedExplicitNil = await waitUntil(timeoutSeconds: 5.0) {
+            client.state == .connected(master)
+        }
+        #expect(connectedExplicitNil)
+    }
+
+    @Test("14. MeshBrowser.mergeDiscoveredMasters preserves TXT metadata and AWDL interface regardless of arrival order")
+    func browserDeduplicationPreservesMetadataAndAWDL() async {
+        // Grab a real NWInterface from NWPathMonitor (if any interface is active on the test host)
+        // so we can exercise non-nil awdlInterface merging and DiscoveredMaster.hasAWDL == true.
+        let ifaceBox = LockedBox<NWInterface?>(nil)
+        let monitor = NWPathMonitor()
+        let monitorQueue = DispatchQueue(label: "com.meshaudio.test.pathmonitor")
+        monitor.pathUpdateHandler = { path in
+            if let first = path.availableInterfaces.first {
+                ifaceBox.withLock {
+                    if $0 == nil { $0 = first }
+                }
+            }
+        }
+        monitor.start(queue: monitorQueue)
+        _ = await waitUntil(timeoutSeconds: 1.0) { ifaceBox.current != nil }
+        monitor.cancel()
+
+        let sampleInterface = ifaceBox.current
+        let expectedMasterId = UUID()
+        let expectedUDPPort: UInt16 = 54_321
+        let serviceEndpoint = NWEndpoint.service(
+            name: "Studio Master",
+            type: AudioConstants.bonjourServiceType,
+            domain: "local.",
+            interface: nil
+        )
+        let id = "Studio Master.\(AudioConstants.bonjourServiceType).local."
+
+        let wifiResultWithMetadata = DiscoveredMaster(
+            id: id,
+            name: "Studio Master",
+            endpoint: serviceEndpoint,
+            masterId: expectedMasterId,
+            udpPort: expectedUDPPort,
+            awdlInterface: nil
+        )
+        let awdlResultWithoutMetadata = DiscoveredMaster(
+            id: id,
+            name: "Studio Master",
+            endpoint: serviceEndpoint,
+            masterId: nil,
+            udpPort: nil,
+            awdlInterface: sampleInterface
+        )
+
+        // Order A: Wi-Fi TXT record arrives first, then AWDL result without TXT metadata.
+        let mergedOrderA = MeshBrowser.mergeDiscoveredMasters([wifiResultWithMetadata, awdlResultWithoutMetadata])
+        // Order B: AWDL result arrives first, then Wi-Fi TXT record.
+        let mergedOrderB = MeshBrowser.mergeDiscoveredMasters([awdlResultWithoutMetadata, wifiResultWithMetadata])
+
+        #expect(mergedOrderA.count == 1)
+        #expect(mergedOrderB.count == 1)
+        #expect(mergedOrderA == mergedOrderB)
+
+        let merged = mergedOrderA[0]
+        #expect(merged.id == id)
+        #expect(merged.masterId == expectedMasterId)
+        #expect(merged.udpPort == expectedUDPPort)
+        #expect(merged.awdlInterface == sampleInterface)
+        #expect(merged.hasAWDL == (sampleInterface != nil))
+
+        // Split TXT metadata across two records (masterId on one, udpPort on the other).
+        let partialIdOnly = DiscoveredMaster(
+            id: id,
+            name: "Studio Master",
+            endpoint: serviceEndpoint,
+            masterId: expectedMasterId,
+            udpPort: nil,
+            awdlInterface: nil
+        )
+        let partialPortAndIface = DiscoveredMaster(
+            id: id,
+            name: "Studio Master",
+            endpoint: serviceEndpoint,
+            masterId: nil,
+            udpPort: expectedUDPPort,
+            awdlInterface: sampleInterface
+        )
+        let mergedSplitA = MeshBrowser.mergeDiscoveredMasters([partialIdOnly, partialPortAndIface])
+        let mergedSplitB = MeshBrowser.mergeDiscoveredMasters([partialPortAndIface, partialIdOnly])
+        #expect(mergedSplitA == mergedSplitB)
+        #expect(mergedSplitA.first?.masterId == expectedMasterId)
+        #expect(mergedSplitA.first?.udpPort == expectedUDPPort)
+        #expect(mergedSplitA.first?.awdlInterface == sampleInterface)
+    }
+
+    @Test("15. MeshClient AWDL-first pinning and fast Auto fallback state machine")
+    func clientAWDLFirstAndFallbackStateMachine() {
+        let bonjourTarget = MeshTarget.bonjour(
+            name: "Studio Master",
+            type: AudioConstants.bonjourServiceType,
+            domain: "local."
+        )
+        let hostTarget = MeshTarget.hostPort(host: "192.168.1.50", port: 50_000)
+
+        // 1. Pinning rules: only Bonjour + preferAWDL + usePreferredInterfaceOnAttempt + non-nil interface.
+        #expect(MeshClient.shouldPinPreferredInterface(
+            target: bonjourTarget,
+            preferAWDL: true,
+            usePreferredInterfaceOnAttempt: true,
+            hasPreferredInterface: true
+        ) == true)
+        #expect(MeshClient.shouldPinPreferredInterface(
+            target: hostTarget,
+            preferAWDL: true,
+            usePreferredInterfaceOnAttempt: true,
+            hasPreferredInterface: true
+        ) == false)
+        #expect(MeshClient.shouldPinPreferredInterface(
+            target: bonjourTarget,
+            preferAWDL: false,
+            usePreferredInterfaceOnAttempt: true,
+            hasPreferredInterface: true
+        ) == false)
+        #expect(MeshClient.shouldPinPreferredInterface(
+            target: bonjourTarget,
+            preferAWDL: true,
+            usePreferredInterfaceOnAttempt: false,
+            hasPreferredInterface: true
+        ) == false)
+        #expect(MeshClient.shouldPinPreferredInterface(
+            target: bonjourTarget,
+            preferAWDL: true,
+            usePreferredInterfaceOnAttempt: true,
+            hasPreferredInterface: false
+        ) == false)
+
+        // 2. Direct AWDL fails before handshake (e.g. 4.0 s timeout or immediate .failed):
+        // must flip off preferred interface and schedule fast 0.25 s fallback to Auto (AWDL + Wi-Fi).
+        let initialFailDecision = MeshClient.resolvePreferredInterfaceDisconnect(
+            usedPreferredInterface: true,
+            wasConnected: false,
+            nextAttempt: 1,
+            preferAWDL: true,
+            hasPreferredInterface: true,
+            currentUsePreferredInterface: true
+        )
+        #expect(initialFailDecision.nextUsePreferredInterface == false)
+        #expect(initialFailDecision.fastFallbackToAuto == true)
+        #expect(initialFailDecision.backoffSeconds == MeshClient.awdlFallbackDelaySeconds)
+        #expect(initialFailDecision.backoffSeconds == 0.25)
+
+        // Next attempt runs in Auto mode (does not pin AWDL).
+        #expect(MeshClient.shouldPinPreferredInterface(
+            target: bonjourTarget,
+            preferAWDL: true,
+            usePreferredInterfaceOnAttempt: initialFailDecision.nextUsePreferredInterface,
+            hasPreferredInterface: true
+        ) == false)
+
+        // 3. Direct AWDL succeeded earlier and later dropped: retry AWDL once on attempt 1 with normal backoff.
+        let postConnectedDrop = MeshClient.resolvePreferredInterfaceDisconnect(
+            usedPreferredInterface: true,
+            wasConnected: true,
+            nextAttempt: 1,
+            preferAWDL: true,
+            hasPreferredInterface: true,
+            currentUsePreferredInterface: true
+        )
+        #expect(postConnectedDrop.nextUsePreferredInterface == true)
+        #expect(postConnectedDrop.fastFallbackToAuto == false)
+        #expect(postConnectedDrop.backoffSeconds == 0.5)
+
+        // If that attempt 1 AWDL retry fails before handshake, immediately fall back to Auto in 0.25 s.
+        let retryAWDLFailed = MeshClient.resolvePreferredInterfaceDisconnect(
+            usedPreferredInterface: true,
+            wasConnected: false,
+            nextAttempt: 2,
+            preferAWDL: true,
+            hasPreferredInterface: true,
+            currentUsePreferredInterface: true
+        )
+        #expect(retryAWDLFailed.nextUsePreferredInterface == false)
+        #expect(retryAWDLFailed.fastFallbackToAuto == true)
+        #expect(retryAWDLFailed.backoffSeconds == 0.25)
+
+        // 4. If user disabled preferAWDL while connected over AWDL and link drops, attempt 1 switches to Auto.
+        let disabledMidSessionDrop = MeshClient.resolvePreferredInterfaceDisconnect(
+            usedPreferredInterface: true,
+            wasConnected: true,
+            nextAttempt: 1,
+            preferAWDL: false,
+            hasPreferredInterface: true,
+            currentUsePreferredInterface: true
+        )
+        #expect(disabledMidSessionDrop.nextUsePreferredInterface == false)
+        #expect(disabledMidSessionDrop.fastFallbackToAuto == false)
+        #expect(disabledMidSessionDrop.backoffSeconds == 0.5)
+
+        // 5. Auto-mode failure uses standard exponential backoff without fast fallback.
+        let autoFail = MeshClient.resolvePreferredInterfaceDisconnect(
+            usedPreferredInterface: false,
+            wasConnected: false,
+            nextAttempt: 2,
+            preferAWDL: true,
+            hasPreferredInterface: true,
+            currentUsePreferredInterface: false
+        )
+        #expect(autoFail.nextUsePreferredInterface == false)
+        #expect(autoFail.fastFallbackToAuto == false)
+        #expect(autoFail.backoffSeconds == 1.0)
+    }
 }

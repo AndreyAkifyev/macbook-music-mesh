@@ -50,6 +50,11 @@ public struct DiscoveredMaster: Identifiable, Equatable, Hashable, Sendable {
     public let endpoint: NWEndpoint
     public let masterId: UUID?
     public let udpPort: UInt16?
+    public let awdlInterface: NWInterface?
+
+    public var hasAWDL: Bool {
+        awdlInterface != nil
+    }
 
     public var target: MeshTarget {
         .bonjour(name: name, type: serviceType, domain: domain)
@@ -62,7 +67,8 @@ public struct DiscoveredMaster: Identifiable, Equatable, Hashable, Sendable {
         domain: String = "local.",
         endpoint: NWEndpoint,
         masterId: UUID? = nil,
-        udpPort: UInt16? = nil
+        udpPort: UInt16? = nil,
+        awdlInterface: NWInterface? = nil
     ) {
         self.id = id
         self.name = name
@@ -71,6 +77,7 @@ public struct DiscoveredMaster: Identifiable, Equatable, Hashable, Sendable {
         self.endpoint = endpoint
         self.masterId = masterId
         self.udpPort = udpPort
+        self.awdlInterface = awdlInterface
     }
 }
 
@@ -198,10 +205,11 @@ public final class MeshBrowser: @unchecked Sendable {
     // MARK: Helpers
 
     private static func parseResults(_ results: Set<NWBrowser.Result>) -> [DiscoveredMaster] {
-        var byId: [String: DiscoveredMaster] = [:]
+        var rawItems: [DiscoveredMaster] = []
+        rawItems.reserveCapacity(results.count)
 
         for result in results {
-            guard case .service(let name, let type, let domain, _) = result.endpoint else {
+            guard case .service(let name, let type, let domain, let endpointInterface) = result.endpoint else {
                 continue
             }
 
@@ -216,24 +224,95 @@ public final class MeshBrowser: @unchecked Sendable {
                 }
             }
 
+            let awdlInterface = result.interfaces.first { $0.name.lowercased().hasPrefix("awdl") }
+                ?? endpointInterface.flatMap { $0.name.lowercased().hasPrefix("awdl") ? $0 : nil }
             let id = "\(name).\(type).\(domain)"
-            let item = DiscoveredMaster(
-                id: id,
-                name: name,
-                serviceType: type,
-                domain: domain,
-                endpoint: result.endpoint,
-                masterId: masterId,
-                udpPort: udpPort
+            rawItems.append(
+                DiscoveredMaster(
+                    id: id,
+                    name: name,
+                    serviceType: type,
+                    domain: domain,
+                    endpoint: result.endpoint,
+                    masterId: masterId,
+                    udpPort: udpPort,
+                    awdlInterface: awdlInterface
+                )
             )
-            if let existing = byId[id] {
-                let existingHasMetadata = existing.masterId != nil || existing.udpPort != nil
-                let newHasMetadata = item.masterId != nil || item.udpPort != nil
-                if newHasMetadata || !existingHasMetadata {
-                    byId[id] = item
+        }
+
+        return mergeDiscoveredMasters(rawItems)
+    }
+
+    /// Deterministically deduplicates multiple `NWBrowser.Result` records for the same Master
+    /// (e.g. discovered simultaneously over `en0` and `awdl0`), preserving both TXT metadata
+    /// (`masterId`, `udpPort`) and `awdlInterface` regardless of input ordering.
+    internal static func mergeDiscoveredMasters(_ items: [DiscoveredMaster]) -> [DiscoveredMaster] {
+        var byId: [String: DiscoveredMaster] = [:]
+        byId.reserveCapacity(items.count)
+
+        for item in items {
+            if let existing = byId[item.id] {
+                let mergedAWDL: NWInterface?
+                switch (existing.awdlInterface, item.awdlInterface) {
+                case (let lhs?, let rhs?):
+                    mergedAWDL = lhs.name <= rhs.name ? lhs : rhs
+                case (let lhs?, nil):
+                    mergedAWDL = lhs
+                case (nil, let rhs?):
+                    mergedAWDL = rhs
+                case (nil, nil):
+                    mergedAWDL = nil
                 }
+
+                let existingMetaScore = (existing.masterId != nil ? 1 : 0) + (existing.udpPort != nil ? 1 : 0)
+                let itemMetaScore = (item.masterId != nil ? 1 : 0) + (item.udpPort != nil ? 1 : 0)
+                let chooseItemForEndpoint: Bool
+                if itemMetaScore != existingMetaScore {
+                    chooseItemForEndpoint = itemMetaScore > existingMetaScore
+                } else if item.hasAWDL != existing.hasAWDL {
+                    chooseItemForEndpoint = item.hasAWDL
+                } else {
+                    chooseItemForEndpoint = false
+                }
+                let preferred = chooseItemForEndpoint ? item : existing
+
+                let mergedMasterId: UUID?
+                switch (existing.masterId, item.masterId) {
+                case (let lhs?, let rhs?):
+                    mergedMasterId = lhs.uuidString <= rhs.uuidString ? lhs : rhs
+                case (let lhs?, nil):
+                    mergedMasterId = lhs
+                case (nil, let rhs?):
+                    mergedMasterId = rhs
+                case (nil, nil):
+                    mergedMasterId = nil
+                }
+
+                let mergedUDPPort: UInt16?
+                switch (existing.udpPort, item.udpPort) {
+                case (let lhs?, let rhs?):
+                    mergedUDPPort = min(lhs, rhs)
+                case (let lhs?, nil):
+                    mergedUDPPort = lhs
+                case (nil, let rhs?):
+                    mergedUDPPort = rhs
+                case (nil, nil):
+                    mergedUDPPort = nil
+                }
+
+                byId[item.id] = DiscoveredMaster(
+                    id: preferred.id,
+                    name: preferred.name,
+                    serviceType: preferred.serviceType,
+                    domain: preferred.domain,
+                    endpoint: preferred.endpoint,
+                    masterId: mergedMasterId,
+                    udpPort: mergedUDPPort,
+                    awdlInterface: mergedAWDL
+                )
             } else {
-                byId[id] = item
+                byId[item.id] = item
             }
         }
 

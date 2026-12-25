@@ -2,6 +2,7 @@ import Foundation
 import MeshAudioIO
 import MeshCore
 import MeshNet
+import Network
 import os
 import SystemConfiguration
 
@@ -496,6 +497,11 @@ final class MeshCoordinator: ObservableObject {
     // MARK: Published Client State
 
     @Published var discoveredMasters: [DiscoveredMaster] = []
+    @Published public var preferAWDL: Bool = true {
+        didSet {
+            client?.preferAWDL = preferAWDL
+        }
+    }
     @Published var clientState: MeshClientState = .disconnected
     @Published var clientLocalMuted: Bool = false
     @Published var activeClientConfig: SpeakerConfig?
@@ -1805,7 +1811,18 @@ final class MeshCoordinator: ObservableObject {
     /// Restores per-speaker delay offsets to the snapshot captured right before the last calibration.
     func revertCalibrationDelays() {
         guard !isCalibrating, let previous = preCalibrationDelays else { return }
+        var restoredEntries: [String] = []
+        restoredEntries.reserveCapacity(previous.count)
         for (peerId, oldDelay) in previous {
+            let speakerName: String
+            if peerId == localIdentity.id {
+                speakerName = localIdentity.name
+            } else {
+                speakerName = connectedPeers.first(where: { $0.id == peerId })?.name ?? peerId.uuidString
+            }
+            let currentDelay = speakerConfigs[peerId]?.delayOffsetMs
+                ?? savedSpeakerConfigs[peerId]?.delayOffsetMs
+                ?? 0.0
             if var cfg = speakerConfigs[peerId] {
                 cfg.delayOffsetMs = oldDelay
                 speakerConfigs[peerId] = cfg
@@ -1814,7 +1831,12 @@ final class MeshCoordinator: ObservableObject {
                 saved.delayOffsetMs = oldDelay
                 savedSpeakerConfigs[peerId] = saved
             }
+            restoredEntries.append(String(format: "%@: %.1fms -> %.1fms", speakerName, currentDelay, oldDelay))
         }
+        MeshLogger.shared.info(
+            category: .audio,
+            "Calibration delays reverted: [\(restoredEntries.sorted().joined(separator: ", "))]"
+        )
         calibrationAppliedDelays = [:]
         preCalibrationDelays = nil
         calibrationWarning = nil
@@ -1861,14 +1883,72 @@ final class MeshCoordinator: ObservableObject {
             }
         }
 
+        // Log calibration session parameters and pre-calibration state for every active speaker.
+        let masterHwLatencyMs = masterPlayer?.currentOutputLatencyMs ?? 0.0
+        MeshLogger.shared.info(
+            category: .audio,
+            String(
+                format: "Calibration start: speakersCount=%d, latencyMode=%@ (%dms), codec=%@, masterHwLatencyMs=%.2f, volumeSyncLock=%@, syncedVolume=%.2f, broadcastOnly=%@",
+                activeSpeakers.count,
+                latencyMode.rawValue,
+                latencyMode.targetLatencyMs,
+                audioCodecMode.shortName,
+                masterHwLatencyMs,
+                volumeSyncLockEnabled ? "yes" : "no",
+                syncedSystemVolume,
+                masterBroadcastOnly ? "yes" : "no"
+            )
+        )
+        let preCalNetDiags = server?.peerNetworkDiagnostics() ?? telemetryStore.peerNetworkDiagnostics
+        for speaker in activeSpeakers {
+            let cfg = speakerConfigs[speaker.id] ?? SpeakerConfig(crossoverHz: crossoverHz)
+            if speaker.id == localIdentity.id {
+                MeshLogger.shared.info(
+                    category: .audio,
+                    String(
+                        format: "Calibration pre-state [Master]: name=%@, role=%@, currentDelayMs=%.1f, muted=%@",
+                        speaker.name,
+                        cfg.role.rawValue,
+                        cfg.delayOffsetMs,
+                        cfg.muted ? "yes" : "no"
+                    )
+                )
+            } else {
+                let tel = peerTelemetryInbox.telemetry(for: speaker.id) ?? latestPeerTelemetry[speaker.id]
+                let diag = preCalNetDiags[speaker.id]
+                MeshLogger.shared.info(
+                    category: .audio,
+                    String(
+                        format: "Calibration pre-state [Peer]: name=%@, role=%@, currentDelayMs=%.1f, muted=%@, iface=%@, synced=%@, rttMs=%.1f, jitterMs=%.1f, bufMs=%.0f, driftPpm=%+.1f, underruns=%llu, drops=%llu",
+                        speaker.name,
+                        cfg.role.rawValue,
+                        cfg.delayOffsetMs,
+                        cfg.muted ? "yes" : "no",
+                        diag?.interfaceLabel ?? "Other",
+                        (tel?.clockSynced == true) ? "yes" : "no",
+                        tel?.rttMs ?? 0.0,
+                        tel?.jitterMs ?? 0.0,
+                        tel?.bufferFillMs ?? 0.0,
+                        tel?.driftPpm ?? 0.0,
+                        tel?.underrunCount ?? 0,
+                        diag?.droppedChunks ?? 0
+                    )
+                )
+            }
+        }
+
         let granted = await MicrophoneRecorder.requestPermission()
         guard !Task.isCancelled, isStillCurrent() else {
+            if Task.isCancelled {
+                MeshLogger.shared.info(category: .audio, "Calibration cancelled")
+            }
             if isStillCurrent() {
                 resetCalibrationUIState()
             }
             return
         }
         guard granted else {
+            MeshLogger.shared.error(category: .audio, "Calibration failed: microphone permission denied")
             calibrationProgressText = ""
             calibrationProgressFraction = 0.0
             calibrationError = "Нет доступа к микрофону. Разрешите доступ в «Системные настройки → Конфиденциальность и безопасность → Микрофон» и повторите."
@@ -1922,6 +2002,15 @@ final class MeshCoordinator: ObservableObject {
 
             calibrationNoiseReport = noiseReport
             calibrationProgressFraction = 0.15
+            MeshLogger.shared.info(
+                category: .audio,
+                String(
+                    format: "Calibration noise floor: rmsDbFS=%.1f dB, recommendedGain=%.2f, env=%@",
+                    noiseReport.rmsDbFS,
+                    noiseReport.recommendedSweepGain,
+                    noiseReport.environmentLabel
+                )
+            )
 
             // 2. Sequential Per-Speaker Log Sweeps (3 trials each)
             let trialsPerSpeaker = 3
@@ -1947,6 +2036,15 @@ final class MeshCoordinator: ObservableObject {
                         acceptedTrials: 0,
                         totalTrials: trialsPerSpeaker,
                         status: .skipped
+                    )
+                    MeshLogger.shared.warning(
+                        category: .audio,
+                        String(
+                            format: "Calibration speaker summary: name=%@, status=%@, measuredArrival=nil, snr=0.0dB, accepted=0/%d, rawTrials=[]",
+                            skipped.peerName,
+                            skipped.status.rawValue,
+                            skipped.totalTrials
+                        )
                     )
                     results.append(skipped)
                     calibrationResults = results
@@ -2018,6 +2116,26 @@ final class MeshCoordinator: ObservableObject {
                     guard isStillCurrent() else { return }
 
                     trials.append(measurement)
+                    MeshLogger.shared.info(
+                        category: .audio,
+                        String(
+                            format: "Calibration trial %@ [trial %d/%d]: arrival=%.2fms, psr=%.1f, snr=%.1fdB, rms=%.1fdB, valid=%@, globalMax=%.2fms (psr=%.1f, lookback=%@), leadMs=%d, micSR=%.0fHz, samples=%d",
+                            speaker.name,
+                            trialIdx + 1,
+                            trialsPerSpeaker,
+                            measurement.arrivalDelayMs,
+                            measurement.psrScore,
+                            measurement.snrDb,
+                            measurement.trialRmsDbFS,
+                            measurement.isValid ? "true" : "false",
+                            measurement.globalMaxDelayMs,
+                            measurement.globalMaxPSR,
+                            measurement.usedFirstArrivalLookback ? "yes" : "no",
+                            leadMs,
+                            seg.sampleRate,
+                            seg.samples.count
+                        )
+                    )
                     completedSteps += 1
                     calibrationProgressFraction = 0.15 + 0.80 * (Double(completedSteps) / Double(totalSteps))
 
@@ -2044,6 +2162,25 @@ final class MeshCoordinator: ObservableObject {
                         trials: trials
                     )
                 }
+                let arrivalStr = speakerResult.measuredArrivalMs.map { String(format: "%.2fms", $0) } ?? "nil"
+                let rawTrialsStr = trials.map {
+                    String(format: "%.2fms(psr=%.1f,%@)", $0.arrivalDelayMs, $0.psrScore, $0.isValid ? "ok" : "inv")
+                }.joined(separator: ", ")
+                let summaryMsg = String(
+                    format: "Calibration speaker summary: name=%@, status=%@, measuredArrival=%@, snr=%.1fdB, accepted=%d/%d, rawTrials=[%@]",
+                    speakerResult.peerName,
+                    speakerResult.status.rawValue,
+                    arrivalStr,
+                    speakerResult.confidenceSnrDb,
+                    speakerResult.acceptedTrials,
+                    speakerResult.totalTrials,
+                    rawTrialsStr
+                )
+                if speakerResult.status == .ok {
+                    MeshLogger.shared.info(category: .audio, summaryMsg)
+                } else {
+                    MeshLogger.shared.warning(category: .audio, summaryMsg)
+                }
                 results.append(speakerResult)
                 calibrationResults = results
             }
@@ -2067,6 +2204,38 @@ final class MeshCoordinator: ObservableObject {
                         speakerConfigs[peerId] = cfg
                     }
                 }
+                for speaker in activeSpeakers {
+                    let oldDelay = delaySnapshot[speaker.id] ?? 0.0
+                    if let newDelay = roundedApplied[speaker.id] {
+                        MeshLogger.shared.info(
+                            category: .audio,
+                            String(
+                                format: "Calibration delay: %@: %.1fms -> %.1fms (applied=yes)",
+                                speaker.name,
+                                oldDelay,
+                                newDelay
+                            )
+                        )
+                    } else {
+                        MeshLogger.shared.info(
+                            category: .audio,
+                            String(
+                                format: "Calibration delay: %@: %.1fms -> %.1fms (applied=no)",
+                                speaker.name,
+                                oldDelay,
+                                oldDelay
+                            )
+                        )
+                        MeshLogger.shared.warning(
+                            category: .audio,
+                            String(
+                                format: "Calibration partial: speaker '%@' kept old delay %.1fms while other speakers were adjusted!",
+                                speaker.name,
+                                oldDelay
+                            )
+                        )
+                    }
+                }
                 preCalibrationDelays = delaySnapshot
                 calibrationAppliedDelays = roundedApplied
                 rebuildStageLayout(broadcastToPeers: false)
@@ -2086,19 +2255,33 @@ final class MeshCoordinator: ObservableObject {
                 }
                 calibrationProgressText = "Калибровка завершена"
             } else {
+                MeshLogger.shared.warning(
+                    category: .audio,
+                    String(
+                        format: "Calibration failed: only %d/%d speakers measured reliably (minimum 2 required)",
+                        aligned.count,
+                        activeSpeakers.count
+                    )
+                )
                 preCalibrationDelays = nil
                 calibrationProgressText = ""
                 calibrationError = "Слишком шумно или слабый сигнал — не удалось надёжно измерить задержки. Поставьте главный Mac ближе к центру и повторите."
             }
         } catch is CancellationError {
+            MeshLogger.shared.info(category: .audio, "Calibration cancelled")
             if isStillCurrent() {
                 resetCalibrationUIState()
             }
         } catch let micError as MicrophoneRecorderError where micError == .captureCancelled {
+            MeshLogger.shared.info(category: .audio, "Calibration cancelled")
             if isStillCurrent() {
                 resetCalibrationUIState()
             }
         } catch let micError as MicrophoneRecorderError {
+            MeshLogger.shared.error(
+                category: .audio,
+                "Calibration microphone error: \(micError.localizedDescription)"
+            )
             guard isStillCurrent() else { return }
             preCalibrationDelays = nil
             calibrationProgressText = ""
@@ -2112,6 +2295,10 @@ final class MeshCoordinator: ObservableObject {
                 calibrationError = "Не удалось запустить микрофон для калибровки: \(micError.localizedDescription)"
             }
         } catch {
+            MeshLogger.shared.error(
+                category: .audio,
+                "Calibration error: \(error.localizedDescription)"
+            )
             guard isStillCurrent() else { return }
             preCalibrationDelays = nil
             calibrationProgressText = ""
@@ -2456,7 +2643,10 @@ final class MeshCoordinator: ObservableObject {
 
     /// Connects to a Bonjour/AWDL-discovered Master node.
     func connectToMaster(_ master: DiscoveredMaster) {
-        connectClient(to: master.target)
+        connectClient(
+            to: master.target,
+            preferredInterface: preferAWDL ? master.awdlInterface : nil
+        )
     }
 
     /// Connects directly to the user-entered `manualHost` and `manualPortText`
@@ -2502,7 +2692,7 @@ final class MeshCoordinator: ObservableObject {
         }
     }
 
-    private func connectClient(to target: MeshTarget) {
+    private func connectClient(to target: MeshTarget, preferredInterface: NWInterface? = nil) {
         guard mode == .client else { return }
 
         errorMessage = nil
@@ -2521,6 +2711,7 @@ final class MeshCoordinator: ObservableObject {
         )
 
         let newClient = MeshClient(localIdentity: localIdentity)
+        newClient.preferAWDL = preferAWDL
         let newPlayer = CoreAudioPlayer(clockSynchronizer: newClient.clockSynchronizer)
         let newVolumeController = SystemVolumeController()
         let hotState = ClientHotPathState(initialLocalMuted: clientLocalMuted)
@@ -2590,13 +2781,35 @@ final class MeshCoordinator: ObservableObject {
             newPlayer?.resetBuffer()
         }
 
-        newClient.onConfigUpdate = { [weak newPlayer, weak newVolumeController, weak self] msg in
+        let synchronizer = newClient.clockSynchronizer
+        newClient.onConfigUpdate = { [weak newPlayer, weak newVolumeController, weak synchronizer, weak self] msg in
             hotState.applyRemoteConfig(msg, to: newPlayer)
             if let clickNs = msg.testClickServerTimeNs {
                 newPlayer?.scheduleTestClick(atServerTimeNs: clickNs)
             }
             if let sweep = msg.calibrationSweep {
                 newPlayer?.scheduleCalibrationSweep(sweep)
+                let clk = synchronizer?.snapshot() ?? ClockSnapshot()
+                let nowServerNs = synchronizer?.localToServerTimeNs(MonotonicClock.nowNs()) ?? MonotonicClock.nowNs()
+                let leadMs = Double(MonotonicClock.signedDiff(sweep.startServerTimeNs, nowServerNs)) / 1_000_000.0
+                let hwLatencyMs = newPlayer?.currentOutputLatencyMs ?? 0.0
+                let sweepLog = String(
+                    format: "Client scheduled calibration sweep: id=%@, leadMs=%.1fms, dur=%dms, gain=%.2f, clockSynced=%@, rtt=%.1fms, jitter=%.1fms, hwOutLatency=%.1fms, currentDelay=%.1fms",
+                    sweep.id.uuidString,
+                    leadMs,
+                    sweep.durationMs,
+                    sweep.gainLinear,
+                    clk.isSynced ? "yes" : "no",
+                    clk.estimatedRttMs,
+                    clk.jitterMs,
+                    hwLatencyMs,
+                    msg.speakerConfig.delayOffsetMs
+                )
+                if leadMs < 20.0 || !clk.isSynced {
+                    MeshLogger.shared.warning(category: .audio, sweepLog)
+                } else {
+                    MeshLogger.shared.info(category: .audio, sweepLog)
+                }
             }
             if let locatePing = msg.locatePing, hotState.shouldTriggerLocatePing(locatePing) {
                 newPlayer?.scheduleLocateChime(atServerTimeNs: locatePing.serverTimeNs)
@@ -2620,7 +2833,6 @@ final class MeshCoordinator: ObservableObject {
             }
         }
 
-        let synchronizer = newClient.clockSynchronizer
         newClient.telemetryProvider = { [weak newPlayer, weak synchronizer] in
             let buf = newPlayer?.telemetry() ?? JitterBufferTelemetry()
             let clk = synchronizer?.snapshot() ?? ClockSnapshot()
@@ -2693,10 +2905,25 @@ final class MeshCoordinator: ObservableObject {
         sleepPreventer.begin(reason: "MeshAudio Client playback")
         startClientTelemetryTimer(connectionGeneration: connGen)
 
-        newClient.connect(to: target)
+        newClient.connect(to: target, preferredInterface: preferredInterface)
     }
 
     private func handleClientConfigUpdate(_ msg: ConfigUpdateMessage, connectionGeneration: UInt64) {
+        let previousDelayMs = activeClientConfig?.delayOffsetMs ?? 0.0
+        let newDelayMs = msg.speakerConfig.delayOffsetMs
+        if abs(newDelayMs - previousDelayMs) >= 0.05 {
+            let hwOutLatencyMs = clientPlayer?.currentOutputLatencyMs ?? 0.0
+            MeshLogger.shared.info(
+                category: .audio,
+                String(
+                    format: "Client delayOffsetMs changed: %.1f -> %.1f ms (latencyTarget=%dms, hwOutLatency=%.1fms)",
+                    previousDelayMs,
+                    newDelayMs,
+                    msg.targetLatencyMs,
+                    hwOutLatencyMs
+                )
+            )
+        }
         activeClientConfig = msg.speakerConfig
         activeClientMasterMuted = msg.masterMuted
         activeClientLatencyMs = msg.targetLatencyMs
@@ -2921,6 +3148,28 @@ final class MeshCoordinator: ObservableObject {
                     totalDrops
                 )
             )
+            for peer in connectedPeers {
+                let cfg = speakerConfigs[peer.id]
+                let tel = filteredTelemetry[peer.id]
+                let diag = netDiags[peer.id]
+                MeshLogger.shared.info(
+                    category: .perf,
+                    String(
+                        format: "Master peer perf: name=%@, iface=%@, synced=%@, rtt=%.1fms, jitter=%.1fms, buf=%.0fms, drift=%+.1fppm, delay=%.1fms, underruns=%llu, drops=%llu, inFlight=%d",
+                        peer.name,
+                        diag?.interfaceLabel ?? "Other",
+                        (tel?.clockSynced == true) ? "yes" : "no",
+                        tel?.rttMs ?? 0.0,
+                        tel?.jitterMs ?? 0.0,
+                        tel?.bufferFillMs ?? 0.0,
+                        tel?.driftPpm ?? 0.0,
+                        cfg?.delayOffsetMs ?? 0.0,
+                        tel?.underrunCount ?? 0,
+                        diag?.droppedChunks ?? 0,
+                        diag?.inFlightChunks ?? 0
+                    )
+                )
+            }
         }
 
         // 4. Evaluate automatic Weak-Wi-Fi escalation (350 ms -> 500 ms).

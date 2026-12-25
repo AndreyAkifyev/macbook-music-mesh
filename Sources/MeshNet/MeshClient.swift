@@ -69,6 +69,10 @@ public final class MeshClient: @unchecked Sendable {
     private static let initialTelemetryDelaySeconds: Double = 0.1
     /// TCP connection + handshake timeout per attempt.
     public static let handshakeTimeoutSeconds: Double = 5.0
+    /// Tighter TCP connection + handshake timeout when attempting direct AWDL before auto-falling back to Wi-Fi.
+    public static let awdlHandshakeTimeoutSeconds: Double = 4.0
+    /// Fast fallback delay when a direct AWDL attempt fails before handshake completion.
+    internal static let awdlFallbackDelaySeconds: Double = 0.25
     /// Exponential backoff ceiling for automatic reconnects.
     public static let maxReconnectBackoffSeconds: Double = 2.0
     /// Maximum number of outstanding UDP sync sequence numbers tracked at once.
@@ -159,6 +163,7 @@ public final class MeshClient: @unchecked Sendable {
     private let stateLock = UnfairLock()
     private var _state: MeshClientState = .disconnected
     private var _autoReconnect: Bool = true
+    private var _preferAWDL: Bool = true
     private var _interfaceLabel: String = "Other"
     private var activeTCPGeneration: UInt64 = 0
 
@@ -179,11 +184,21 @@ public final class MeshClient: @unchecked Sendable {
         set { stateLock.withLock { _autoReconnect = newValue } }
     }
 
+    /// Whether Bonjour connections should attempt direct Apple AWDL (`awdl0`) first when available,
+    /// automatically falling back to Auto (AWDL + Wi-Fi) if AWDL fails.
+    public var preferAWDL: Bool {
+        get { stateLock.withLock { _preferAWDL } }
+        set { stateLock.withLock { _preferAWDL = newValue } }
+    }
+
     // MARK: Network-Queue Confined TCP State
 
     private var tcpConnection: NWConnection?
     private var parser = TCPFrameParser()
     private var currentTarget: MeshTarget?
+    private var preferredInterface: NWInterface?
+    private var usePreferredInterfaceOnAttempt: Bool = false
+    private var currentAttemptUsedPreferredInterface: Bool = false
     private var connectedMaster: PeerIdentity?
     private var userDisconnected: Bool = true
     private var reconnectAttempt: Int = 0
@@ -203,6 +218,7 @@ public final class MeshClient: @unchecked Sendable {
     private var udpRetryWorkItem: DispatchWorkItem?
     private var hasStartedUDPLoop: Bool = false
     private var hasLoggedInitialClockLock: Bool = false
+    private var lastLoggedOffsetNs: Int64? = nil
     private var nextUDPSeq: UInt32 = 1
     private var pendingUDPProbes: [UInt32: UInt64] = [:]
     private var pendingUDPSeqOrder: [UInt32] = []
@@ -233,20 +249,26 @@ public final class MeshClient: @unchecked Sendable {
     // MARK: Public Connection API
 
     /// Connects to a Master specified by a `MeshTarget` (Bonjour or manual `host:port`).
-    public func connect(to target: MeshTarget) {
+    /// When `preferredInterface` is provided (e.g. `awdl0` from `DiscoveredMaster`) and `preferAWDL`
+    /// is enabled, `MeshClient` attempts a direct AWDL connection first and automatically falls back
+    /// to Auto (AWDL + Wi-Fi) if the direct AWDL attempt fails.
+    public func connect(to target: MeshTarget, preferredInterface: NWInterface? = nil) {
         let generation = advanceTCPGeneration(resetInterfaceLabel: true)
         networkQueue.async { [weak self] in
             guard let self, self.isCurrentTCPGeneration(generation) else { return }
             self.userDisconnected = false
             self.reconnectAttempt = 0
             self.currentTarget = target
+            self.preferredInterface = preferredInterface
+            self.usePreferredInterfaceOnAttempt = (preferredInterface != nil && self.preferAWDL)
+            self.currentAttemptUsedPreferredInterface = false
             self.openTCPConnectionLocked(to: target, isReconnect: false, generation: generation)
         }
     }
 
     /// Convenience wrapper to connect to a `DiscoveredMaster`.
     public func connect(to master: DiscoveredMaster) {
-        connect(to: master.target)
+        connect(to: master.target, preferredInterface: preferAWDL ? master.awdlInterface : nil)
     }
 
     /// Convenience wrapper to connect directly to a `host:port`.
@@ -267,6 +289,9 @@ public final class MeshClient: @unchecked Sendable {
             self.userDisconnected = true
             self.reconnectAttempt = 0
             self.currentTarget = nil
+            self.preferredInterface = nil
+            self.usePreferredInterfaceOnAttempt = false
+            self.currentAttemptUsedPreferredInterface = false
             self.tearDownCurrentSessionLocked(resetClock: true)
             self.transitionState(.disconnected)
             if hadSession {
@@ -335,10 +360,22 @@ public final class MeshClient: @unchecked Sendable {
                 "MeshClient invalid target \(target.displayName): \(error.localizedDescription)"
             )
             currentTarget = nil
+            preferredInterface = nil
+            usePreferredInterfaceOnAttempt = false
+            currentAttemptUsedPreferredInterface = false
             emitError(error)
             transitionState(.disconnected)
             return
         }
+
+        let shouldPinAWDL = Self.shouldPinPreferredInterface(
+            target: target,
+            preferAWDL: preferAWDL,
+            usePreferredInterfaceOnAttempt: usePreferredInterfaceOnAttempt,
+            hasPreferredInterface: preferredInterface != nil
+        )
+        let awdlToPin: NWInterface? = shouldPinAWDL ? preferredInterface : nil
+        currentAttemptUsedPreferredInterface = shouldPinAWDL
 
         MeshLogger.shared.info(
             category: .network,
@@ -358,6 +395,14 @@ public final class MeshClient: @unchecked Sendable {
 
         let params = NWParameters(tls: nil, tcp: tcpOptions)
         params.includePeerToPeer = true
+        params.serviceClass = .interactiveVideo
+        if let awdl = awdlToPin {
+            params.requiredInterface = awdl
+            MeshLogger.shared.info(
+                category: .network,
+                "Attempting direct AWDL connection via \(awdl.name) to \(target.displayName)"
+            )
+        }
 
         let connection = NWConnection(to: endpoint, using: params)
         tcpConnection = connection
@@ -379,7 +424,8 @@ public final class MeshClient: @unchecked Sendable {
             )
         }
         handshakeTimeoutItem = timeoutItem
-        networkQueue.asyncAfter(deadline: .now() + Self.handshakeTimeoutSeconds, execute: timeoutItem)
+        let timeoutSeconds = shouldPinAWDL ? Self.awdlHandshakeTimeoutSeconds : Self.handshakeTimeoutSeconds
+        networkQueue.asyncAfter(deadline: .now() + timeoutSeconds, execute: timeoutItem)
 
         connection.pathUpdateHandler = { [weak self] newPath in
             guard let self, self.isCurrentTCPGeneration(generation) else { return }
@@ -623,6 +669,10 @@ public final class MeshClient: @unchecked Sendable {
                 MeshLogger.shared.error(category: .network, err.localizedDescription)
                 // Protocol mismatch is fatal; do not loop reconnecting.
                 userDisconnected = true
+                currentTarget = nil
+                preferredInterface = nil
+                usePreferredInterfaceOnAttempt = false
+                currentAttemptUsedPreferredInterface = false
                 advanceTCPGeneration(resetInterfaceLabel: true)
                 tearDownCurrentSessionLocked(resetClock: true)
                 emitError(err)
@@ -685,7 +735,8 @@ public final class MeshClient: @unchecked Sendable {
             return nil
         }
         udpClockSyncStarted = true
-        startUDPClockSync(to: udpEndpoint)
+        let requiredInterface: NWInterface? = currentAttemptUsedPreferredInterface ? preferredInterface : nil
+        startUDPClockSync(to: udpEndpoint, requiredInterface: requiredInterface)
         return udpEndpoint
     }
 
@@ -715,10 +766,11 @@ public final class MeshClient: @unchecked Sendable {
                    case .hostPort(.ipv6(let localV6), _) = localEndpoint {
                     boundInterface = localV6.interface
                 }
+                let pinnedInterface: NWInterface? = currentAttemptUsedPreferredInterface ? preferredInterface : nil
                 let fallbackInterface = activePath?.availableInterfaces.first(where: {
                     activePath?.usesInterfaceType($0.type) == true
                 }) ?? activePath?.availableInterfaces.first
-                if let iface = boundInterface ?? fallbackInterface,
+                if let iface = boundInterface ?? pinnedInterface ?? fallbackInterface,
                    let scoped = IPv6Address(v6.rawValue, iface) {
                     return .hostPort(host: .ipv6(scoped), port: nwPort)
                 }
@@ -807,11 +859,26 @@ public final class MeshClient: @unchecked Sendable {
             return
         }
 
+        let wasConnected = (connectedMaster != nil)
+        let usedPreferredInterface = currentAttemptUsedPreferredInterface
+
         // Stops UDP clock sync and resets `clockSynchronizer` atomically on `udpClockQueue`
         // so no in-flight UDP echo from the old session can pollute the synchronizer.
         tearDownCurrentSessionLocked(resetClock: true)
 
-        if let error {
+        let willAutoReconnect = !userDisconnected && autoReconnect && currentTarget != nil
+        let decision = Self.resolvePreferredInterfaceDisconnect(
+            usedPreferredInterface: usedPreferredInterface,
+            wasConnected: wasConnected,
+            nextAttempt: reconnectAttempt + 1,
+            preferAWDL: preferAWDL,
+            hasPreferredInterface: preferredInterface != nil,
+            currentUsePreferredInterface: usePreferredInterfaceOnAttempt
+        )
+
+        // Avoid flashing a transient UI error banner during a planned automatic AWDL -> Auto fallback.
+        let isPlannedAWDLFallback = willAutoReconnect && decision.fastFallbackToAuto
+        if let error, !isPlannedAWDLFallback {
             emitError(error)
         }
 
@@ -824,6 +891,10 @@ public final class MeshClient: @unchecked Sendable {
         )
 
         guard !userDisconnected, autoReconnect, let target = currentTarget else {
+            currentTarget = nil
+            preferredInterface = nil
+            usePreferredInterfaceOnAttempt = false
+            currentAttemptUsedPreferredInterface = false
             transitionState(.disconnected)
             return
         }
@@ -831,13 +902,24 @@ public final class MeshClient: @unchecked Sendable {
         reconnectAttempt += 1
         let attempt = reconnectAttempt
 
-        transitionState(.reconnecting(attempt: attempt, reason: reason))
-        emitWillReconnect(attempt: attempt, reason: reason)
+        usePreferredInterfaceOnAttempt = decision.nextUsePreferredInterface
+        if decision.fastFallbackToAuto {
+            MeshLogger.shared.warning(
+                category: .network,
+                "Direct AWDL connection to \(target.displayName) failed (\(reason)); falling back to Auto (AWDL + Wi-Fi)"
+            )
+        }
 
-        let backoffSeconds = Self.backoffDelay(forAttempt: attempt)
+        let reconnectReason = decision.fastFallbackToAuto
+            ? "AWDL unavailable (\(reason)); switching to Wi-Fi"
+            : reason
+        transitionState(.reconnecting(attempt: attempt, reason: reconnectReason))
+        emitWillReconnect(attempt: attempt, reason: reconnectReason)
+
+        let backoffSeconds = decision.backoffSeconds
         MeshLogger.shared.warning(
             category: .network,
-            String(format: "Scheduling reconnect #%d in %.1fs (reason: %@)", attempt, backoffSeconds, reason)
+            String(format: "Scheduling reconnect #%d in %.2fs (reason: %@)", attempt, backoffSeconds, reconnectReason)
         )
         let workItem = DispatchWorkItem { [weak self] in
             guard let self,
@@ -852,6 +934,50 @@ public final class MeshClient: @unchecked Sendable {
         }
         reconnectWorkItem = workItem
         networkQueue.asyncAfter(deadline: .now() + backoffSeconds, execute: workItem)
+    }
+
+    internal struct PreferredInterfaceDisconnectDecision: Equatable, Sendable {
+        let nextUsePreferredInterface: Bool
+        let fastFallbackToAuto: Bool
+        let backoffSeconds: Double
+    }
+
+    internal static func shouldPinPreferredInterface(
+        target: MeshTarget,
+        preferAWDL: Bool,
+        usePreferredInterfaceOnAttempt: Bool,
+        hasPreferredInterface: Bool
+    ) -> Bool {
+        guard case .bonjour = target else { return false }
+        return preferAWDL && usePreferredInterfaceOnAttempt && hasPreferredInterface
+    }
+
+    internal static func resolvePreferredInterfaceDisconnect(
+        usedPreferredInterface: Bool,
+        wasConnected: Bool,
+        nextAttempt: Int,
+        preferAWDL: Bool,
+        hasPreferredInterface: Bool,
+        currentUsePreferredInterface: Bool
+    ) -> PreferredInterfaceDisconnectDecision {
+        var nextUse = currentUsePreferredInterface
+        var fastFallback = false
+        if usedPreferredInterface {
+            if !wasConnected {
+                // Direct AWDL attempt failed before completing handshake: fall back immediately to Auto (AWDL + Wi-Fi).
+                nextUse = false
+                fastFallback = true
+            } else {
+                // Direct AWDL succeeded earlier and later dropped: try restoring AWDL once on attempt 1.
+                nextUse = (nextAttempt == 1 && preferAWDL && hasPreferredInterface)
+            }
+        }
+        let delay = fastFallback ? awdlFallbackDelaySeconds : backoffDelay(forAttempt: nextAttempt)
+        return PreferredInterfaceDisconnectDecision(
+            nextUsePreferredInterface: nextUse,
+            fastFallbackToAuto: fastFallback,
+            backoffSeconds: delay
+        )
     }
 
     internal static func backoffDelay(forAttempt attempt: Int) -> Double {
@@ -878,6 +1004,7 @@ public final class MeshClient: @unchecked Sendable {
         }
 
         connectedMaster = nil
+        currentAttemptUsedPreferredInterface = false
         hasStartedTCPExchange = false
         pendingUDPClockPort = nil
         udpClockSyncStarted = false
@@ -904,14 +1031,18 @@ public final class MeshClient: @unchecked Sendable {
         udpGenLock.withLock { activeUDPGeneration }
     }
 
-    private func startUDPClockSync(to endpoint: NWEndpoint) {
+    private func startUDPClockSync(to endpoint: NWEndpoint, requiredInterface: NWInterface? = nil) {
         let generation: UInt64 = udpGenLock.withLock {
             activeUDPGeneration &+= 1
             return activeUDPGeneration
         }
         udpClockQueue.async { [weak self] in
             guard let self, self.currentUDPGeneration() == generation else { return }
-            self.openUDPConnectionLocked(to: endpoint, generation: generation)
+            self.openUDPConnectionLocked(
+                to: endpoint,
+                requiredInterface: requiredInterface,
+                generation: generation
+            )
         }
     }
 
@@ -932,17 +1063,26 @@ public final class MeshClient: @unchecked Sendable {
         }
     }
 
-    private func openUDPConnectionLocked(to endpoint: NWEndpoint, generation: UInt64) {
+    private func openUDPConnectionLocked(
+        to endpoint: NWEndpoint,
+        requiredInterface: NWInterface?,
+        generation: UInt64
+    ) {
         guard currentUDPGeneration() == generation else { return }
         tearDownUDPConnectionLocked()
 
         let udpParams = NWParameters.udp
         udpParams.includePeerToPeer = true
+        udpParams.serviceClass = .interactiveVoice
+        if let requiredInterface {
+            udpParams.requiredInterface = requiredInterface
+        }
 
         let connection = NWConnection(to: endpoint, using: udpParams)
         udpConnection = connection
         hasStartedUDPLoop = false
         hasLoggedInitialClockLock = false
+        lastLoggedOffsetNs = nil
 
         connection.stateUpdateHandler = { [weak self] newState in
             guard let self, self.currentUDPGeneration() == generation else { return }
@@ -950,10 +1090,19 @@ public final class MeshClient: @unchecked Sendable {
             case .ready:
                 guard !self.hasStartedUDPLoop else { return }
                 self.hasStartedUDPLoop = true
-                self.receiveNextUDPEchoLocked(from: connection, endpoint: endpoint, generation: generation)
+                self.receiveNextUDPEchoLocked(
+                    from: connection,
+                    endpoint: endpoint,
+                    requiredInterface: requiredInterface,
+                    generation: generation
+                )
                 self.sendUDPProbeAndScheduleNextLocked(over: connection, generation: generation)
             case .failed:
-                self.scheduleUDPRetryLocked(endpoint: endpoint, generation: generation)
+                self.scheduleUDPRetryLocked(
+                    endpoint: endpoint,
+                    requiredInterface: requiredInterface,
+                    generation: generation
+                )
             case .cancelled:
                 break
             default:
@@ -964,7 +1113,11 @@ public final class MeshClient: @unchecked Sendable {
         connection.start(queue: udpClockQueue)
     }
 
-    private func scheduleUDPRetryLocked(endpoint: NWEndpoint, generation: UInt64) {
+    private func scheduleUDPRetryLocked(
+        endpoint: NWEndpoint,
+        requiredInterface: NWInterface?,
+        generation: UInt64
+    ) {
         guard currentUDPGeneration() == generation else { return }
         MeshLogger.shared.logRateLimited(
             key: "client.udp.error",
@@ -977,7 +1130,11 @@ public final class MeshClient: @unchecked Sendable {
 
         let retryWork = DispatchWorkItem { [weak self] in
             guard let self, self.currentUDPGeneration() == generation else { return }
-            self.openUDPConnectionLocked(to: endpoint, generation: generation)
+            self.openUDPConnectionLocked(
+                to: endpoint,
+                requiredInterface: requiredInterface,
+                generation: generation
+            )
         }
         udpRetryWorkItem = retryWork
         udpClockQueue.asyncAfter(deadline: .now() + Self.udpRetryDelaySeconds, execute: retryWork)
@@ -990,6 +1147,7 @@ public final class MeshClient: @unchecked Sendable {
         udpRetryWorkItem = nil
         hasStartedUDPLoop = false
         hasLoggedInitialClockLock = false
+        lastLoggedOffsetNs = nil
 
         if let connection = udpConnection {
             udpConnection = nil
@@ -1030,6 +1188,7 @@ public final class MeshClient: @unchecked Sendable {
     private func receiveNextUDPEchoLocked(
         from connection: NWConnection,
         endpoint: NWEndpoint,
+        requiredInterface: NWInterface?,
         generation: UInt64
     ) {
         guard currentUDPGeneration() == generation, udpConnection === connection else { return }
@@ -1051,30 +1210,77 @@ public final class MeshClient: @unchecked Sendable {
                         t3ServerSendNs: reply.t3ServerSendNs,
                         t4ClientRecvNs: t4
                     )
-                    if snapshot.isSynced && !self.hasLoggedInitialClockLock {
-                        self.hasLoggedInitialClockLock = true
-                        let offsetMs = Double(snapshot.offsetNs) / 1_000_000.0
-                        MeshLogger.shared.info(
-                            category: .clock,
-                            String(
-                                format: "Initial clock lock: offset=%.2f ms, rtt=%.2f ms, jitter=%.2f ms (samples=%d)",
-                                offsetMs,
-                                snapshot.estimatedRttMs,
-                                snapshot.jitterMs,
-                                snapshot.sampleCount
+                    if snapshot.isSynced {
+                        if !self.hasLoggedInitialClockLock {
+                            self.hasLoggedInitialClockLock = true
+                            let offsetMs = Double(snapshot.offsetNs) / 1_000_000.0
+                            MeshLogger.shared.info(
+                                category: .clock,
+                                String(
+                                    format: "Initial clock lock: offset=%.2f ms, rtt=%.2f ms, jitter=%.2f ms (samples=%d)",
+                                    offsetMs,
+                                    snapshot.estimatedRttMs,
+                                    snapshot.jitterMs,
+                                    snapshot.sampleCount
+                                )
                             )
-                        )
+                        }
+                        if let prev = self.lastLoggedOffsetNs {
+                            let (rawDelta, overflow) = snapshot.offsetNs.subtractingReportingOverflow(prev)
+                            let clampedDeltaNs: Int64 = overflow
+                                ? (snapshot.offsetNs >= prev ? Int64.max : Int64.min)
+                                : rawDelta
+                            let deltaMs = Double(clampedDeltaNs) / 1_000_000.0
+                            if abs(deltaMs) >= 3.0 {
+                                MeshLogger.shared.logRateLimited(
+                                    key: "client.clock.shift",
+                                    minIntervalSeconds: 2.0,
+                                    level: .warning,
+                                    category: .clock,
+                                    String(
+                                        format: "Clock offset shifted by %+.2f ms (rtt=%.2f ms, jitter=%.2f ms, samples=%d)",
+                                        deltaMs,
+                                        snapshot.estimatedRttMs,
+                                        snapshot.jitterMs,
+                                        snapshot.sampleCount
+                                    )
+                                )
+                            }
+                        }
+                        self.lastLoggedOffsetNs = snapshot.offsetNs
+                    } else {
+                        if self.lastLoggedOffsetNs != nil {
+                            let newOffsetMs = Double(snapshot.offsetNs) / 1_000_000.0
+                            MeshLogger.shared.warning(
+                                category: .clock,
+                                String(
+                                    format: "Clock jump reset detected (>50 ms step): rtt=%.2f ms, newOffset=%.2f ms",
+                                    snapshot.estimatedRttMs,
+                                    newOffsetMs
+                                )
+                            )
+                        }
+                        self.lastLoggedOffsetNs = nil
                     }
                     self.emitClockUpdate(snapshot)
                 }
             }
 
             if error != nil {
-                self.scheduleUDPRetryLocked(endpoint: endpoint, generation: generation)
+                self.scheduleUDPRetryLocked(
+                    endpoint: endpoint,
+                    requiredInterface: requiredInterface,
+                    generation: generation
+                )
                 return
             }
 
-            self.receiveNextUDPEchoLocked(from: connection, endpoint: endpoint, generation: generation)
+            self.receiveNextUDPEchoLocked(
+                from: connection,
+                endpoint: endpoint,
+                requiredInterface: requiredInterface,
+                generation: generation
+            )
         }
     }
 

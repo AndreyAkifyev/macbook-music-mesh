@@ -1112,4 +1112,98 @@ struct AcousticCalibratorTests {
             #expect(decodedVol.systemVolume == expected)
         }
     }
+
+    // MARK: - Test 16: SweepTrialMeasurement Global-Max & Lookback Diagnostics (v1.1.3)
+
+    @Test("SweepTrialMeasurement populates globalMaxDelayMs, globalMaxPSR, and usedFirstArrivalLookback accurately")
+    func sweepTrialGlobalMaxAndLookbackDiagnostics() {
+        // 1. Backward-compatible initializer defaults
+        let legacyInit = SweepTrialMeasurement(
+            arrivalDelayMs: 12.0,
+            psrScore: 18.0,
+            snrDb: 25.1,
+            trialRmsDbFS: -24.0,
+            isValid: true
+        )
+        #expect(legacyInit.globalMaxDelayMs == 0.0)
+        #expect(legacyInit.globalMaxPSR == 0.0)
+        #expect(legacyInit.usedFirstArrivalLookback == false)
+
+        let sr = AudioConstants.sampleRate
+        let micStartNs: UInt64 = 80_000_000_000
+        let preRollMs = 100.0
+        let sweepStartNs = micStartNs + UInt64(preRollMs * 1_000_000.0)
+        let micLength = Int(sr * 1.0)
+
+        // 2. Direct-only sweep -> usedFirstArrivalLookback == false, globalMax matches direct peak
+        do {
+            let directDelayMs = 21.4
+            let cmd = CalibrationSweepCommand(startServerTimeNs: sweepStartNs)
+            let directStartSample = (preRollMs + directDelayMs) * sr / 1000.0
+            let mic = renderSweepIntoMic(
+                micLengthSamples: micLength,
+                sweepStartInMicSamples: directStartSample,
+                command: cmd,
+                sampleRate: sr,
+                amplitude: 0.45
+            )
+
+            let measurement = AcousticCalibrator.estimateTrialArrival(
+                micSamples: mic,
+                micStartServerTimeNs: micStartNs,
+                command: cmd,
+                sampleRate: sr
+            )
+
+            #expect(measurement.isValid)
+            #expect(measurement.usedFirstArrivalLookback == false)
+            #expect(abs(measurement.arrivalDelayMs - directDelayMs) < 0.15)
+            #expect(abs(measurement.globalMaxDelayMs - directDelayMs) < 0.15)
+            #expect(measurement.globalMaxPSR > 20.0)
+            #expect(abs(measurement.globalMaxPSR - measurement.psrScore) < 1e-6)
+        }
+
+        // 3. Strong wall echo (1.15x at +15 ms) -> usedFirstArrivalLookback == true,
+        //    arrivalDelayMs locks on direct wave while globalMaxDelayMs reports the stronger echo
+        do {
+            let directDelayMs = 19.3
+            let echoDelayMs = directDelayMs + 15.0
+            let cmd = CalibrationSweepCommand(startServerTimeNs: sweepStartNs)
+            let directStartSample = (preRollMs + directDelayMs) * sr / 1000.0
+            let echoStartSample = (preRollMs + echoDelayMs) * sr / 1000.0
+
+            var mic = renderSweepIntoMic(
+                micLengthSamples: micLength,
+                sweepStartInMicSamples: directStartSample,
+                command: cmd,
+                sampleRate: sr,
+                amplitude: 0.40
+            )
+            addSweepToMic(
+                &mic,
+                sweepStartInMicSamples: echoStartSample,
+                command: cmd,
+                sampleRate: sr,
+                amplitude: 0.40 * 1.15
+            )
+            var rng = DeterministicRNG(seed: 0x113_BEEF)
+            for i in 0..<micLength {
+                mic[i] += Float(rng.nextGaussian() * 0.02)
+            }
+
+            let measurement = AcousticCalibrator.estimateTrialArrival(
+                micSamples: mic,
+                micStartServerTimeNs: micStartNs,
+                command: cmd,
+                sampleRate: sr
+            )
+
+            #expect(measurement.isValid)
+            #expect(measurement.usedFirstArrivalLookback == true)
+            #expect(abs(measurement.arrivalDelayMs - directDelayMs) < 0.25)
+            #expect(abs(measurement.globalMaxDelayMs - echoDelayMs) < 0.25)
+            #expect(measurement.globalMaxPSR > measurement.psrScore)
+            #expect(measurement.globalMaxPSR > 7.5)
+        }
+    }
 }
