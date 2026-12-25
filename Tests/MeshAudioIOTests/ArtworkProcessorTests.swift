@@ -1294,4 +1294,523 @@ struct ArtworkProcessorTests {
 
         detector.stop()
     }
+
+    // MARK: - v1.1.2 Browser navigator.mediaSession.metadata, Pause & JS-Disabled Hint Tests
+
+    @Test("NowPlayingDetector reads Chromium & Safari navigator.mediaSession.metadata JSON, normalizes protocol-relative artwork, fetches cover art, and clears hints")
+    func detectorBrowserMediaSessionChromiumAndSafari() async throws {
+        let sep = "\u{001F}"
+        let recSep = "\u{001E}"
+        let yandexRelativeArt = "//avatars.yandex.net/get-music-content/12345/abcdef/400x400"
+        let expectedYandexArtURL = "https://avatars.yandex.net/get-music-content/12345/abcdef/400x400"
+        let expectedYandexArtID = ArtworkProcessor.stableArtworkID(for: expectedYandexArtURL)
+
+        let safariArtURL = "https://lh3.googleusercontent.com/ytmusic-cover-512"
+        let expectedSafariArtID = ArtworkProcessor.stableArtworkID(for: safariArtURL)
+
+        let artPNG = try #require(Self.makeSyntheticImageData(width: 128, height: 128, type: .png) { ctx, w, h in
+            ctx.setFillColor(red: 0.95, green: 0.72, blue: 0.08, alpha: 1.0)
+            ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        })
+        let processedYandexArt = try #require(ArtworkProcessor.processImageData(artPNG, artworkID: expectedYandexArtID))
+        let processedSafariArt = try #require(ArtworkProcessor.processImageData(artPNG, artworkID: expectedSafariArtID))
+
+        final class Box: @unchecked Sendable {
+            private let lock = NSLock()
+            var scripts: [String] = []
+            var fetchedURLs: [String] = []
+            var updates: [NowPlayingUpdate] = []
+
+            func recordScript(_ s: String) { lock.withLock { scripts.append(s) } }
+            func recordFetch(_ u: String) { lock.withLock { fetchedURLs.append(u) } }
+            func appendUpdate(_ u: NowPlayingUpdate) { lock.withLock { updates.append(u) } }
+            func snapshot() -> (scripts: [String], fetchedURLs: [String], updates: [NowPlayingUpdate]) {
+                lock.withLock { (scripts, fetchedURLs, updates) }
+            }
+        }
+
+        // 1. Chromium (Chrome Helper) with Yandex Music tab + protocol-relative artwork URL
+        let chromeBox = Box()
+        let chromeDetector = NowPlayingDetector(
+            pollIntervalSeconds: 60.0,
+            audioAppsProvider: { _ in
+                [
+                    NowPlayingDetector.CandidateApp(
+                        pid: 1101,
+                        name: "Google Chrome Helper (Renderer)",
+                        bundleIdentifier: "com.google.Chrome.helper",
+                        isPlayingAudio: true
+                    )
+                ]
+            },
+            appleScriptRunner: { source, bundleID in
+                chromeBox.recordScript(source)
+                guard bundleID == "com.google.Chrome" else { return .failed(-1, "") }
+                if source.contains("execute tab 2 of window 1 javascript") {
+                    return .success(
+                        #"{"t":"Кукушка","a":"Кино","al":"Чёрный альбом","img":"\#(yandexRelativeArt)"}"#
+                    )
+                }
+                let tabs = [
+                    "0\(sep)1\(sep)1\(sep)GitHub\(sep)https://github.com/meshaudio/app",
+                    "1\(sep)1\(sep)2\(sep)Яндекс Музыка — собираем музыку и подкасты\(sep)https://music.yandex.ru/home"
+                ].joined(separator: recSep)
+                return .success(tabs)
+            },
+            artworkFetcher: { urlString in
+                chromeBox.recordFetch(urlString)
+                return processedYandexArt
+            }
+        )
+
+        chromeDetector.onUpdate = { chromeBox.appendUpdate($0) }
+        chromeDetector.start(allowedPIDsProvider: { nil })
+        chromeDetector.pollOnceForTesting()
+
+        for _ in 0..<40 {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+            if chromeBox.snapshot().updates.count >= 2 { break }
+        }
+        chromeDetector.drainQueueForTesting()
+        chromeDetector.stop()
+
+        let chromeSnap = chromeBox.snapshot()
+        #expect(chromeSnap.scripts.contains { $0.contains("execute tab 2 of window 1 javascript") })
+        #expect(chromeSnap.fetchedURLs == [expectedYandexArtURL])
+        #expect(chromeSnap.updates.count == 2)
+        #expect(chromeSnap.updates[0].info?.title == "Кукушка")
+        #expect(chromeSnap.updates[0].info?.artist == "Кино")
+        #expect(chromeSnap.updates[0].info?.album == "Чёрный альбом")
+        #expect(chromeSnap.updates[0].info?.sourceApp == "Яндекс Музыка")
+        #expect(chromeSnap.updates[0].info?.artworkID == expectedYandexArtID)
+        #expect(chromeSnap.updates[0].hint == nil)
+        #expect(chromeSnap.updates[1].artworkJPEG == processedYandexArt.jpegData)
+        #expect(chromeSnap.updates[1].hint == nil)
+
+        // 2. Safari with YouTube Music tab + https:// artwork URL
+        let safariBox = Box()
+        let safariDetector = NowPlayingDetector(
+            pollIntervalSeconds: 60.0,
+            audioAppsProvider: { _ in
+                [
+                    NowPlayingDetector.CandidateApp(
+                        pid: 1102,
+                        name: "Safari Web Content",
+                        bundleIdentifier: "com.apple.WebKit.WebContent",
+                        isPlayingAudio: true
+                    )
+                ]
+            },
+            appleScriptRunner: { source, bundleID in
+                safariBox.recordScript(source)
+                guard bundleID == "com.apple.Safari" else { return .failed(-1, "") }
+                if source.contains("do JavaScript") && source.contains("in tab 3 of window 2") {
+                    return .success(
+                        #"{"t":"Resonance","a":"HOME","al":"Odyssey","img":"\#(safariArtURL)"}"#
+                    )
+                }
+                let tabs = [
+                    "1\(sep)1\(sep)1\(sep)Docs\(sep)https://developer.apple.com/",
+                    "0\(sep)2\(sep)3\(sep)YouTube Music\(sep)https://music.youtube.com/watch?v=xyz"
+                ].joined(separator: recSep)
+                return .success(tabs)
+            },
+            artworkFetcher: { urlString in
+                safariBox.recordFetch(urlString)
+                return processedSafariArt
+            }
+        )
+
+        safariDetector.onUpdate = { safariBox.appendUpdate($0) }
+        safariDetector.start(allowedPIDsProvider: { nil })
+        safariDetector.pollOnceForTesting()
+
+        for _ in 0..<40 {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+            if safariBox.snapshot().updates.count >= 2 { break }
+        }
+        safariDetector.drainQueueForTesting()
+        safariDetector.stop()
+
+        let safariSnap = safariBox.snapshot()
+        #expect(safariSnap.scripts.contains { $0.contains("do JavaScript") && $0.contains("in tab 3 of window 2") })
+        #expect(safariSnap.fetchedURLs == [safariArtURL])
+        #expect(safariSnap.updates.count == 2)
+        #expect(safariSnap.updates[0].info?.title == "Resonance")
+        #expect(safariSnap.updates[0].info?.artist == "HOME")
+        #expect(safariSnap.updates[0].info?.album == "Odyssey")
+        #expect(safariSnap.updates[0].info?.sourceApp == "YouTube Music")
+        #expect(safariSnap.updates[0].info?.artworkID == expectedSafariArtID)
+        #expect(safariSnap.updates[0].hint == nil)
+        #expect(safariSnap.updates[1].artworkJPEG == processedSafariArt.jpegData)
+    }
+
+    @Test("NowPlayingDetector handles __PAUSED__ by checking second music tab and clearing track when all music tabs are paused")
+    func detectorBrowserMediaSessionPausedFallbackAndClear() {
+        let sep = "\u{001F}"
+        let recSep = "\u{001E}"
+
+        final class State: @unchecked Sendable {
+            private let lock = NSLock()
+            var secondTabPaused = false
+            var updates: [NowPlayingUpdate] = []
+
+            func setSecondPaused(_ paused: Bool) { lock.withLock { secondTabPaused = paused } }
+            func isSecondPaused() -> Bool { lock.withLock { secondTabPaused } }
+            func append(_ u: NowPlayingUpdate) { lock.withLock { updates.append(u) } }
+            func all() -> [NowPlayingUpdate] { lock.withLock { updates } }
+        }
+        let state = State()
+
+        let detector = NowPlayingDetector(
+            pollIntervalSeconds: 60.0,
+            audioAppsProvider: { _ in
+                [
+                    NowPlayingDetector.CandidateApp(
+                        pid: 1201,
+                        name: "Google Chrome",
+                        bundleIdentifier: "com.google.Chrome",
+                        isPlayingAudio: true
+                    )
+                ]
+            },
+            appleScriptRunner: { source, _ in
+                if source.contains("execute tab 1 of window 1 javascript") {
+                    return .success("__PAUSED__")
+                }
+                if source.contains("execute tab 2 of window 1 javascript") {
+                    if state.isSecondPaused() {
+                        return .success("__PAUSED__")
+                    }
+                    return .success(#"{"t":"Strobe","a":"deadmau5","al":"","img":""}"#)
+                }
+                let tabs = [
+                    "1\(sep)1\(sep)1\(sep)Яндекс Музыка\(sep)https://music.yandex.ru/home",
+                    "0\(sep)1\(sep)2\(sep)SoundCloud\(sep)https://soundcloud.com/deadmau5/strobe"
+                ].joined(separator: recSep)
+                return .success(tabs)
+            },
+            artworkFetcher: { _ in nil }
+        )
+
+        detector.onUpdate = { state.append($0) }
+        detector.start(allowedPIDsProvider: { nil })
+
+        // Tab 1 (active Yandex Music) is __PAUSED__ -> skips to Tab 2 (SoundCloud) and picks up its playing track
+        detector.pollOnceForTesting()
+        #expect(state.all().last?.info?.title == "Strobe")
+        #expect(state.all().last?.info?.artist == "deadmau5")
+        #expect(state.all().last?.info?.sourceApp == "SoundCloud")
+        #expect(state.all().last?.hint == nil)
+
+        // When Tab 2 also pauses, ALL music tabs are paused -> clears track cleanly (does NOT fall back to "Google Chrome")
+        state.setSecondPaused(true)
+        detector.pollOnceForTesting()
+        #expect(state.all().last?.info == nil)
+        #expect(state.all().last?.hint == nil)
+
+        detector.stop()
+    }
+
+    @Test("NowPlayingDetector handles __JS_ERR__ with Russian hint, clean Yandex Music fallback, 6s retry cooldown, and automatic recovery")
+    func detectorBrowserJSDisabledHintCooldownAndAutoRecovery() async throws {
+        let sep = "\u{001F}"
+        let recSep = "\u{001E}"
+        let artURL = "https://avatars.yandex.net/get-music-content/999/cover/400x400"
+        let artPNG = try #require(Self.makeSyntheticImageData(width: 128, height: 128, type: .png) { ctx, w, h in
+            ctx.setFillColor(red: 0.9, green: 0.3, blue: 0.1, alpha: 1.0)
+            ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        })
+        let processedArt = try #require(
+            ArtworkProcessor.processImageData(artPNG, artworkID: ArtworkProcessor.stableArtworkID(for: artURL))
+        )
+
+        final class Harness: @unchecked Sendable {
+            private let lock = NSLock()
+            var clockNs: UInt64 = 1_000_000_000
+            var jsEnabled = false
+            var jsExecCalls = 0
+            var updates: [NowPlayingUpdate] = []
+
+            func nowNs() -> UInt64 { lock.withLock { clockNs } }
+            func advance(byNs delta: UInt64) { lock.withLock { clockNs += delta } }
+            func setJSEnabled(_ enabled: Bool) { lock.withLock { jsEnabled = enabled } }
+            func isJSEnabled() -> Bool { lock.withLock { jsEnabled } }
+            func bumpJSCall() { lock.withLock { jsExecCalls += 1 } }
+            func append(_ u: NowPlayingUpdate) { lock.withLock { updates.append(u) } }
+            func snapshot() -> (jsCalls: Int, updates: [NowPlayingUpdate]) {
+                lock.withLock { (jsExecCalls, updates) }
+            }
+        }
+        let harness = Harness()
+
+        let detector = NowPlayingDetector(
+            pollIntervalSeconds: 60.0,
+            audioAppsProvider: { _ in
+                [
+                    NowPlayingDetector.CandidateApp(
+                        pid: 1301,
+                        name: "Google Chrome Helper (Renderer)",
+                        bundleIdentifier: "com.google.Chrome.helper",
+                        isPlayingAudio: true
+                    )
+                ]
+            },
+            appleScriptRunner: { source, _ in
+                if source.contains("execute tab 1 of window 1 javascript") {
+                    harness.bumpJSCall()
+                    if !harness.isJSEnabled() {
+                        return .success(
+                            "__JS_ERR__:12:Executing JavaScript through AppleScript is turned off. To turn it on, from the menu bar, go to View > Developer > Allow JavaScript from Apple Events."
+                        )
+                    }
+                    return .success(
+                        #"{"t":"Звезда по имени Солнце","a":"Кино","al":"","img":"\#(artURL)"}"#
+                    )
+                }
+                let tabs = [
+                    "1\(sep)1\(sep)1\(sep)Яндекс Музыка — собираем музыку и подкасты для вас\(sep)https://music.yandex.ru/home"
+                ].joined(separator: recSep)
+                return .success(tabs)
+            },
+            artworkFetcher: { _ in processedArt },
+            nowUptimeNs: { harness.nowNs() }
+        )
+
+        detector.onUpdate = { harness.append($0) }
+        detector.start(allowedPIDsProvider: { nil })
+
+        // Poll 1: JS disabled -> emits clean "Яндекс Музыка" fallback (NOT "Google Chrome") + exact Chrome hint
+        detector.pollOnceForTesting()
+        let expectedHint = "Для трека и обложки в Google Chrome: Вид → Разработчикам → Разрешить JavaScript из Apple Events"
+        let snap1 = harness.snapshot()
+        #expect(snap1.jsCalls == 1)
+        #expect(snap1.updates.count == 1)
+        #expect(snap1.updates[0].info?.title == "Яндекс Музыка")
+        #expect(snap1.updates[0].info?.sourceApp == "Яндекс Музыка")
+        #expect(snap1.updates[0].info?.accentPrimaryRGB == [255, 204, 0])
+        #expect(snap1.updates[0].info?.accentSecondaryRGB == [235, 94, 40])
+        #expect(snap1.updates[0].hint == expectedHint)
+
+        // Polls 2 & 3 inside the 6 s cooldown window must NOT hammer JS AppleScript, and must keep hint stable (zero churn)
+        harness.advance(byNs: 2_000_000_000)
+        detector.pollOnceForTesting()
+        harness.advance(byNs: 2_000_000_000)
+        detector.pollOnceForTesting()
+
+        let snap2 = harness.snapshot()
+        #expect(snap2.jsCalls == 1)
+        #expect(snap2.updates.count == 1)
+
+        // User enables "Allow JavaScript from Apple Events" and cooldown expires (>6 s) -> automatic recovery!
+        harness.setJSEnabled(true)
+        harness.advance(byNs: 3_000_000_000)
+        detector.pollOnceForTesting()
+        // Immediately after the recovery poll (before the 150 ms startup timer fires), exactly 2 JS calls occurred
+        #expect(harness.snapshot().jsCalls == 2)
+
+        for _ in 0..<40 {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+            if harness.snapshot().updates.count >= 3 { break }
+        }
+        detector.drainQueueForTesting()
+
+        let snap3 = harness.snapshot()
+        #expect(snap3.jsCalls >= 2)
+        #expect(snap3.updates.count == 3)
+        #expect(snap3.updates[1].info?.title == "Звезда по имени Солнце")
+        #expect(snap3.updates[1].info?.artist == "Кино")
+        #expect(snap3.updates[1].info?.sourceApp == "Яндекс Музыка")
+        #expect(snap3.updates[1].hint == nil)
+        #expect(snap3.updates[2].artworkJPEG == processedArt.jpegData)
+        #expect(snap3.updates[2].hint == nil)
+
+        // Verify Safari hint string format too
+        #expect(
+            NowPlayingDetector.browserJavaScriptHint(bundleID: NowPlayingDetector.safariBundleID)
+                == "Для трека и обложки в Safari включите: Разработка → Разрешить JavaScript из Apple Events"
+        )
+        #expect(
+            NowPlayingDetector.browserJavaScriptHint(bundleID: "ru.yandex.desktop.yandex-browser")
+                == "Для трека и обложки в Яндекс Браузер: Вид → Разработчикам → Разрешить JavaScript из Apple Events"
+        )
+
+        detector.stop()
+    }
+
+    @Test("NowPlayingDetector handles transient -1728 tab-closed errors, >30-tab active tab (tIdx=0), 3rd playing music tab, and stop() cooldown reset")
+    func detectorBrowserEdgeCasesTransientErrorActiveTabAndThirdTab() {
+        // 1. JS snippet must remain strictly AppleScript-double-quote-safe (no ", \, or newlines)
+        let js = NowPlayingDetector.mediaSessionJavaScript
+        #expect(!js.contains("\""))
+        #expect(!js.contains("\\"))
+        #expect(!js.contains("\n"))
+
+        // 2. Transient -1728 ("Can't get tab") is NOT a JS-disabled error, while code 12 and localized JS messages ARE
+        #expect(!NowPlayingDetector.isJavaScriptAppleEventsDisabledError(code: -1728, message: "Can't get tab 2 of window 1."))
+        #expect(NowPlayingDetector.isJavaScriptAppleEventsDisabledError(code: 12, message: "Executing JavaScript through AppleScript is turned off."))
+        #expect(NowPlayingDetector.isJavaScriptAppleEventsDisabledError(code: -10000, message: "You must enable 'Allow JavaScript from Apple Events'"))
+        #expect(NowPlayingDetector.isJavaScriptAppleEventsDisabledError(code: -10000, message: "Включите Разрешить JavaScript из Apple Events"))
+
+        let sep = "\u{001F}"
+        let recSep = "\u{001E}"
+
+        // 3. Transient -1728 on Tab 1 must NOT emit a false JS-disabled hint and must continue to Tab 2
+        var transientUpdates: [NowPlayingUpdate] = []
+        let transientDetector = NowPlayingDetector(
+            pollIntervalSeconds: 60.0,
+            audioAppsProvider: { _ in
+                [
+                    NowPlayingDetector.CandidateApp(
+                        pid: 1401,
+                        name: "Google Chrome",
+                        bundleIdentifier: "com.google.Chrome",
+                        isPlayingAudio: true
+                    )
+                ]
+            },
+            appleScriptRunner: { source, _ in
+                if source.contains("execute tab 1 of window 1 javascript") {
+                    return .success("__JS_ERR__:-1728:Can't get tab 1 of window 1.")
+                }
+                if source.contains("execute tab 2 of window 1 javascript") {
+                    return .success(#"{"t":"Around the World","a":"Daft Punk","al":"Homework","img":""}"#)
+                }
+                let tabs = [
+                    "1\(sep)1\(sep)1\(sep)Яндекс Музыка\(sep)https://music.yandex.ru/home",
+                    "0\(sep)1\(sep)2\(sep)YouTube Music\(sep)https://music.youtube.com/watch?v=123"
+                ].joined(separator: recSep)
+                return .success(tabs)
+            },
+            artworkFetcher: { _ in nil }
+        )
+        transientDetector.onUpdate = { transientUpdates.append($0) }
+        transientDetector.start(allowedPIDsProvider: { nil })
+        transientDetector.pollOnceForTesting()
+        transientDetector.stop()
+
+        #expect(transientUpdates.last?.info?.title == "Around the World")
+        #expect(transientUpdates.last?.hint == nil)
+
+        // 4. Active tab beyond tab #30 emitted with tIdx=0 uses `execute active tab of window 1 javascript`
+        final class ScriptBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var scripts: [String] = []
+            func append(_ s: String) { lock.withLock { scripts.append(s) } }
+            func all() -> [String] { lock.withLock { scripts } }
+        }
+        let activeTabScripts = ScriptBox()
+        var activeTabUpdates: [NowPlayingUpdate] = []
+        let overflowDetector = NowPlayingDetector(
+            pollIntervalSeconds: 60.0,
+            audioAppsProvider: { _ in
+                [
+                    NowPlayingDetector.CandidateApp(
+                        pid: 1402,
+                        name: "Google Chrome",
+                        bundleIdentifier: "com.google.Chrome",
+                        isPlayingAudio: true
+                    )
+                ]
+            },
+            appleScriptRunner: { source, _ in
+                activeTabScripts.append(source)
+                if source.contains("execute active tab of window 1 javascript") {
+                    return .success(#"{"t":"Digital Love","a":"Daft Punk","al":"Discovery","img":""}"#)
+                }
+                let tabs = [
+                    "0\(sep)1\(sep)1\(sep)GitHub\(sep)https://github.com/meshaudio/app",
+                    "1\(sep)1\(sep)0\(sep)Яндекс Музыка\(sep)https://music.yandex.ru/home"
+                ].joined(separator: recSep)
+                return .success(tabs)
+            },
+            artworkFetcher: { _ in nil }
+        )
+        overflowDetector.onUpdate = { activeTabUpdates.append($0) }
+        overflowDetector.start(allowedPIDsProvider: { nil })
+        overflowDetector.pollOnceForTesting()
+        overflowDetector.stop()
+
+        #expect(activeTabScripts.all().contains { $0.contains("execute active tab of window 1 javascript") })
+        #expect(activeTabUpdates.last?.info?.title == "Digital Love")
+        #expect(activeTabUpdates.last?.info?.sourceApp == "Яндекс Музыка")
+
+        // 5. 3 music tabs: tabs 1 & 2 are __PAUSED__, tab 3 is a playing YouTube track -> Fallback 1 resolves tab 3
+        var thirdTabUpdates: [NowPlayingUpdate] = []
+        let thirdTabDetector = NowPlayingDetector(
+            pollIntervalSeconds: 60.0,
+            audioAppsProvider: { _ in
+                [
+                    NowPlayingDetector.CandidateApp(
+                        pid: 1403,
+                        name: "Google Chrome",
+                        bundleIdentifier: "com.google.Chrome",
+                        isPlayingAudio: true
+                    )
+                ]
+            },
+            appleScriptRunner: { source, _ in
+                if source.contains("execute tab 1 of window 1 javascript")
+                    || source.contains("execute tab 2 of window 1 javascript") {
+                    return .success("__PAUSED__")
+                }
+                let tabs = [
+                    "1\(sep)1\(sep)1\(sep)Яндекс Музыка\(sep)https://music.yandex.ru/home",
+                    "0\(sep)1\(sep)2\(sep)Spotify\(sep)https://open.spotify.com/track/123",
+                    "0\(sep)1\(sep)3\(sep)Daft Punk - Instant Crush - YouTube\(sep)https://www.youtube.com/watch?v=abc"
+                ].joined(separator: recSep)
+                return .success(tabs)
+            },
+            artworkFetcher: { _ in nil }
+        )
+        thirdTabDetector.onUpdate = { thirdTabUpdates.append($0) }
+        thirdTabDetector.start(allowedPIDsProvider: { nil })
+        thirdTabDetector.pollOnceForTesting()
+        thirdTabDetector.stop()
+
+        #expect(thirdTabUpdates.last?.info?.title == "Instant Crush")
+        #expect(thirdTabUpdates.last?.info?.artist == "Daft Punk")
+        #expect(thirdTabUpdates.last?.info?.sourceApp == "YouTube")
+
+        // 6. stop() clears jsDisabledCooldownUntilNs so restarting re-probes JS immediately
+        final class RestartBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var jsCalls = 0
+            func bump() { lock.withLock { jsCalls += 1 } }
+            func count() -> Int { lock.withLock { jsCalls } }
+        }
+        let restartBox = RestartBox()
+        let restartDetector = NowPlayingDetector(
+            pollIntervalSeconds: 60.0,
+            audioAppsProvider: { _ in
+                [
+                    NowPlayingDetector.CandidateApp(
+                        pid: 1404,
+                        name: "Google Chrome",
+                        bundleIdentifier: "com.google.Chrome",
+                        isPlayingAudio: true
+                    )
+                ]
+            },
+            appleScriptRunner: { source, _ in
+                if source.contains("execute tab 1 of window 1 javascript") {
+                    restartBox.bump()
+                    return .success("__JS_ERR__:12:Executing JavaScript through AppleScript is turned off.")
+                }
+                return .success("1\(sep)1\(sep)1\(sep)Яндекс Музыка\(sep)https://music.yandex.ru/home")
+            },
+            artworkFetcher: { _ in nil },
+            nowUptimeNs: { 5_000_000_000 }
+        )
+        restartDetector.start(allowedPIDsProvider: { nil })
+        restartDetector.pollOnceForTesting()
+        restartDetector.pollOnceForTesting() // Inside cooldown -> skipped
+        #expect(restartBox.count() == 1)
+
+        restartDetector.stop()
+        restartDetector.start(allowedPIDsProvider: { nil })
+        restartDetector.pollOnceForTesting() // Cooldown was cleared on stop() -> re-probes immediately
+        #expect(restartBox.count() == 2)
+        restartDetector.stop()
+    }
 }

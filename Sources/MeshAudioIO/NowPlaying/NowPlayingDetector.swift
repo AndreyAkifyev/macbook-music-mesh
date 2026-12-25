@@ -4,14 +4,16 @@ import MeshCore
 
 // MARK: - NowPlayingUpdate
 
-/// Combined track metadata and optional resized JPEG artwork emitted by `NowPlayingDetector`.
+/// Combined track metadata, optional resized JPEG artwork, and optional user hint emitted by `NowPlayingDetector`.
 public struct NowPlayingUpdate: Equatable, Sendable {
     public let info: NowPlayingInfo?
     public let artworkJPEG: Data?
+    public let hint: String?
 
-    public init(info: NowPlayingInfo?, artworkJPEG: Data?) {
+    public init(info: NowPlayingInfo?, artworkJPEG: Data?, hint: String? = nil) {
         self.info = info
         self.artworkJPEG = artworkJPEG
+        self.hint = hint
     }
 }
 
@@ -78,6 +80,13 @@ public final class NowPlayingDetector: @unchecked Sendable {
     private static let maxArtworkCacheEntries = 12
     private static let maxMetadataFieldLength = 200
     private static let defaultPollIntervalSeconds: TimeInterval = 2.0
+    private static let maxMediaSessionTabQueries = 2
+    /// Short retry cooldown after a browser reports "Allow JavaScript from Apple Events" is disabled.
+    /// Kept intentionally short (not session-permanent) so enabling the browser setting activates
+    /// track metadata and artwork automatically within ~6 seconds without restarting MeshAudio.
+    static let jsDisabledRetryCooldownNs: UInt64 = 6_000_000_000
+    /// Pure single-quoted ES5 JavaScript snippet safe to embed inside AppleScript double quotes.
+    static let mediaSessionJavaScript: String = "(function(){try{var ms=navigator.mediaSession;if(!ms||!ms.metadata||!ms.metadata.title)return '';if(ms.playbackState==='paused')return '__PAUSED__';var m=ms.metadata;var img='';var best=-1;if(m.artwork&&m.artwork.length){for(var i=0;i<m.artwork.length;i++){var a=m.artwork[i];var s=(a&&typeof a.src==='string')?a.src.trim():'';if(!s)continue;if(s.indexOf('https://')!==0&&s.indexOf('http://')!==0&&s.indexOf('//')!==0)continue;var sc=i;if(a&&typeof a.sizes==='string'){var p=a.sizes.toLowerCase().split('x');var w=parseInt(p[0],10);if(!isNaN(w)&&w>0)sc=w*1000+i;}if(sc>=best){best=sc;img=s;}}}return JSON.stringify({t:String(m.title||''),a:String(m.artist||''),al:String(m.album||''),img:img});}catch(e){return '';}})()"
     /// Grace window bridging the brief lag between a DistributedNotification "Playing" event
     /// and CoreAudio flipping `isPlayingAudio` to `true` on track start/skip.
     static let distributedCoreAudioLagGraceNs: UInt64 = 3_000_000_000
@@ -123,14 +132,16 @@ public final class NowPlayingDetector: @unchecked Sendable {
     private var distributedEventSequence: UInt64 = 0
 
     private var generation: UInt64 = 0
-    private var lastEmittedUpdate = NowPlayingUpdate(info: nil, artworkJPEG: nil)
+    private var lastEmittedUpdate = NowPlayingUpdate(info: nil, artworkJPEG: nil, hint: nil)
     private var activeTrackInfo: NowPlayingInfo?
+    private var activeHint: String?
     private var activeArtworkID: String?
     private var inFlightArtworkID: String?
     private var lastFailedArtworkID: String?
     private var artworkFetchTask: Task<Void, Never>?
 
     private var deniedAutomationBundleIDs: Set<String> = []
+    private var jsDisabledCooldownUntilNs: [String: UInt64] = [:]
     private var artworkCache: [String: ProcessedArtwork] = [:]
     private var artworkCacheOrder: [String] = []
 
@@ -238,10 +249,12 @@ public final class NowPlayingDetector: @unchecked Sendable {
             isRunning = false
             allowedPIDsProvider = nil
             activeTrackInfo = nil
+            activeHint = nil
             activeArtworkID = nil
             inFlightArtworkID = nil
             lastFailedArtworkID = nil
-            lastEmittedUpdate = NowPlayingUpdate(info: nil, artworkJPEG: nil)
+            jsDisabledCooldownUntilNs.removeAll()
+            lastEmittedUpdate = NowPlayingUpdate(info: nil, artworkJPEG: nil, hint: nil)
         }
     }
 
@@ -257,10 +270,11 @@ public final class NowPlayingDetector: @unchecked Sendable {
                 self.generation &+= 1
                 self.cancelArtworkTaskLockedOnQueue()
                 self.activeTrackInfo = nil
+                self.activeHint = nil
                 self.activeArtworkID = nil
                 self.inFlightArtworkID = nil
                 self.lastFailedArtworkID = nil
-                self.emitIfChangedOnQueue(NowPlayingUpdate(info: nil, artworkJPEG: nil))
+                self.emitIfChangedOnQueue(NowPlayingUpdate(info: nil, artworkJPEG: nil, hint: nil))
             } else if self.isRunning {
                 self.performPollTickOnQueue()
             }
@@ -448,12 +462,17 @@ public final class NowPlayingDetector: @unchecked Sendable {
 
     // MARK: - Poll Cycle
 
-    private struct DetectedTrack {
+    private struct DetectedTrack: Equatable {
         let title: String
         let artist: String?
         let album: String?
         let sourceApp: String
         let artworkURL: String?
+    }
+
+    private struct ResolvedTrackResult {
+        let track: DetectedTrack
+        let hint: String?
     }
 
     private func performPollTickOnQueue() {
@@ -464,6 +483,9 @@ public final class NowPlayingDetector: @unchecked Sendable {
         // Clear cached distributed notification state for apps that have quit.
         for bundleID in Array(distributedState.keys) where !isAppRunning(bundleID) {
             distributedState.removeValue(forKey: bundleID)
+        }
+        for bundleID in Array(jsDisabledCooldownUntilNs.keys) where !isAppRunning(bundleID) {
+            jsDisabledCooldownUntilNs.removeValue(forKey: bundleID)
         }
 
         let allowedPIDs = allowedPIDsProvider?()
@@ -480,8 +502,8 @@ public final class NowPlayingDetector: @unchecked Sendable {
             return
         }
 
-        if let detected = resolveTrackOnQueue(from: candidates) {
-            applyDetectedTrackOnQueue(detected)
+        if let resolved = resolveTrackOnQueue(from: candidates) {
+            applyDetectedTrackOnQueue(resolved.track, hint: resolved.hint)
         } else {
             handleNoActiveTrackOnQueue()
         }
@@ -551,17 +573,24 @@ public final class NowPlayingDetector: @unchecked Sendable {
         case unavailable
     }
 
+    private enum BrowserQueryOutcome {
+        case playing(DetectedTrack, hint: String?)
+        case paused
+        case none(hint: String?)
+    }
+
     private func handleNoActiveTrackOnQueue() {
         generation &+= 1
         cancelArtworkTaskLockedOnQueue()
         activeTrackInfo = nil
+        activeHint = nil
         activeArtworkID = nil
         inFlightArtworkID = nil
         lastFailedArtworkID = nil
-        emitIfChangedOnQueue(NowPlayingUpdate(info: nil, artworkJPEG: nil))
+        emitIfChangedOnQueue(NowPlayingUpdate(info: nil, artworkJPEG: nil, hint: nil))
     }
 
-    private func resolveTrackOnQueue(from candidates: [CandidateApp]) -> DetectedTrack? {
+    private func resolveTrackOnQueue(from candidates: [CandidateApp]) -> ResolvedTrackResult? {
         // Prioritize dedicated scriptable music apps first, then browsers, then other playing apps.
         // Within the same tier, prefer apps actively producing CoreAudio output, then most recent notification.
         let ordered = candidates.sorted { lhs, rhs in
@@ -580,6 +609,7 @@ public final class NowPlayingDetector: @unchecked Sendable {
 
         var queriedBundleIDs = Set<String>()
         var confirmedPausedBundleIDs = Set<String>()
+        var pendingHint: String? = nil
 
         for app in ordered {
             guard let scriptBundleID = normalizedScriptableBundleID(for: app) else {
@@ -592,6 +622,7 @@ public final class NowPlayingDetector: @unchecked Sendable {
             // NSAppleScript so closed/uninstalled apps are never woken or queried.
             guard isAppRunning(scriptBundleID) else {
                 distributedState.removeValue(forKey: scriptBundleID)
+                jsDisabledCooldownUntilNs.removeValue(forKey: scriptBundleID)
                 continue
             }
 
@@ -602,7 +633,7 @@ public final class NowPlayingDetector: @unchecked Sendable {
                let cachedState = distributedState[scriptBundleID] {
                 switch cachedState {
                 case .playing(let record):
-                    return record.track
+                    return ResolvedTrackResult(track: record.track, hint: nil)
                 case .paused:
                     confirmedPausedBundleIDs.insert(scriptBundleID)
                     continue
@@ -616,7 +647,7 @@ public final class NowPlayingDetector: @unchecked Sendable {
             if scriptBundleID == Self.spotifyBundleID {
                 switch querySpotifyOnQueue() {
                 case .playing(let track):
-                    return track
+                    return ResolvedTrackResult(track: track, hint: nil)
                 case .notPlaying:
                     confirmedPausedBundleIDs.insert(scriptBundleID)
                 case .unavailable:
@@ -625,20 +656,41 @@ public final class NowPlayingDetector: @unchecked Sendable {
             } else if scriptBundleID == Self.appleMusicBundleID {
                 switch queryAppleMusicOnQueue() {
                 case .playing(let track):
-                    return track
+                    return ResolvedTrackResult(track: track, hint: nil)
                 case .notPlaying:
                     confirmedPausedBundleIDs.insert(scriptBundleID)
                 case .unavailable:
                     break
                 }
             } else if Self.chromiumBundleIDs.contains(scriptBundleID) {
-                let fallbackName = friendlyBrowserName(bundleID: scriptBundleID, rawName: app.name)
-                if let track = queryChromiumBrowserOnQueue(bundleID: scriptBundleID, fallbackAppName: fallbackName) {
-                    return track
+                let fallbackName = Self.friendlyBrowserName(bundleID: scriptBundleID, rawName: app.name)
+                switch queryChromiumBrowserOnQueue(
+                    bundleID: scriptBundleID,
+                    fallbackAppName: fallbackName,
+                    isPlayingAudio: app.isPlayingAudio
+                ) {
+                case .playing(let track, let hint):
+                    return ResolvedTrackResult(track: track, hint: hint)
+                case .paused:
+                    confirmedPausedBundleIDs.insert(scriptBundleID)
+                case .none(let hint):
+                    if pendingHint == nil {
+                        pendingHint = hint
+                    }
                 }
             } else if scriptBundleID == Self.safariBundleID {
-                if let track = querySafariOnQueue(fallbackAppName: "Safari") {
-                    return track
+                switch querySafariOnQueue(
+                    fallbackAppName: "Safari",
+                    isPlayingAudio: app.isPlayingAudio
+                ) {
+                case .playing(let track, let hint):
+                    return ResolvedTrackResult(track: track, hint: hint)
+                case .paused:
+                    confirmedPausedBundleIDs.insert(scriptBundleID)
+                case .none(let hint):
+                    if pendingHint == nil {
+                        pendingHint = hint
+                    }
                 }
             }
         }
@@ -655,20 +707,24 @@ public final class NowPlayingDetector: @unchecked Sendable {
             return true
         }) {
             let displayName = friendlyFallbackAppName(for: activeApp)
-            return DetectedTrack(
-                title: displayName,
-                artist: nil,
-                album: nil,
-                sourceApp: displayName,
-                artworkURL: nil
+            return ResolvedTrackResult(
+                track: DetectedTrack(
+                    title: displayName,
+                    artist: nil,
+                    album: nil,
+                    sourceApp: displayName,
+                    artworkURL: nil
+                ),
+                hint: pendingHint
             )
         }
 
         return nil
     }
 
-    private func applyDetectedTrackOnQueue(_ track: DetectedTrack) {
+    private func applyDetectedTrackOnQueue(_ track: DetectedTrack, hint: String?) {
         let fallbackPalette = ArtworkProcessor.fallbackPalette(forSourceApp: track.sourceApp)
+        activeHint = hint
 
         if let artworkURL = validatedArtworkLocation(track.artworkURL) {
             let artworkID = ArtworkProcessor.stableArtworkID(for: artworkURL)
@@ -690,7 +746,7 @@ public final class NowPlayingDetector: @unchecked Sendable {
                     accentSecondaryRGB: cached.secondaryRGB
                 )
                 activeTrackInfo = info
-                emitIfChangedOnQueue(NowPlayingUpdate(info: info, artworkJPEG: cached.jpegData))
+                emitIfChangedOnQueue(NowPlayingUpdate(info: info, artworkJPEG: cached.jpegData, hint: hint))
                 return
             }
 
@@ -706,7 +762,7 @@ public final class NowPlayingDetector: @unchecked Sendable {
                 accentSecondaryRGB: fallbackPalette.secondary
             )
             activeTrackInfo = immediateInfo
-            emitIfChangedOnQueue(NowPlayingUpdate(info: immediateInfo, artworkJPEG: nil))
+            emitIfChangedOnQueue(NowPlayingUpdate(info: immediateInfo, artworkJPEG: nil, hint: hint))
 
             if inFlightArtworkID != artworkID && lastFailedArtworkID != artworkID {
                 startArtworkFetchOnQueue(urlString: artworkURL, artworkID: artworkID)
@@ -734,7 +790,7 @@ public final class NowPlayingDetector: @unchecked Sendable {
             accentSecondaryRGB: fallbackPalette.secondary
         )
         activeTrackInfo = info
-        emitIfChangedOnQueue(NowPlayingUpdate(info: info, artworkJPEG: nil))
+        emitIfChangedOnQueue(NowPlayingUpdate(info: info, artworkJPEG: nil, hint: hint))
     }
 
     // MARK: - Artwork Fetch & Bounded LRU Cache
@@ -784,7 +840,7 @@ public final class NowPlayingDetector: @unchecked Sendable {
                 self.activeTrackInfo = currentInfo
 
                 self.emitIfChangedOnQueue(
-                    NowPlayingUpdate(info: currentInfo, artworkJPEG: stored.jpegData)
+                    NowPlayingUpdate(info: currentInfo, artworkJPEG: stored.jpegData, hint: self.activeHint)
                 )
             }
         }
@@ -991,11 +1047,40 @@ public final class NowPlayingDetector: @unchecked Sendable {
         )
     }
 
-    private func queryChromiumBrowserOnQueue(bundleID: String, fallbackAppName: String) -> DetectedTrack? {
-        guard Self.chromiumBundleIDs.contains(bundleID) else { return nil }
+    private struct BrowserTabRecord {
+        let isActiveFrontTab: Bool
+        let windowIndex: Int?
+        let tabIndex: Int?
+        let title: String
+        let url: String
+    }
+
+    private struct MediaSessionPayload: Decodable {
+        let t: String?
+        let a: String?
+        let al: String?
+        let img: String?
+    }
+
+    enum MediaSessionParseResult: Equatable {
+        case track(title: String, artist: String?, album: String?, sourceApp: String, artworkURL: String?)
+        case paused
+        case jsError(code: Int, message: String)
+        case empty
+    }
+
+    private func queryChromiumBrowserOnQueue(
+        bundleID: String,
+        fallbackAppName: String,
+        isPlayingAudio: Bool
+    ) -> BrowserQueryOutcome {
+        guard Self.chromiumBundleIDs.contains(bundleID) else { return .none(hint: nil) }
 
         // Uses `active tab of w` (not `active tab index`) so the exact same AppleScript
-        // compiles cleanly across Chrome, Yandex Browser, Brave, Edge, AND Arc.
+        // compiles cleanly across Chrome, Yandex Browser, Brave, Edge, AND Arc, while emitting
+        // real `(wIdx, tIdx)` indices on every record without duplicating the active tab.
+        // If window 1 has > 30 tabs and the active tab lies past index 30, it is appended with
+        // `tIdx = 0` so `buildMediaSessionAppleScript` targets `active tab of window 1`.
         let script = """
         if application id "\(bundleID)" is running then
             tell application id "\(bundleID)"
@@ -1013,11 +1098,12 @@ public final class NowPlayingDetector: @unchecked Sendable {
                 repeat with wIdx from 1 to winCount
                     try
                         set w to window wIdx
+                        set hasAct to false
+                        set actTitle to ""
+                        set actURL to ""
                         if wIdx is 1 then
                             try
                                 set actTab to active tab of w
-                                set actTitle to ""
-                                set actURL to ""
                                 try
                                     set actTitle to title of actTab
                                 on error errMsg number errNum
@@ -1030,8 +1116,7 @@ public final class NowPlayingDetector: @unchecked Sendable {
                                 end try
                                 if actTitle is missing value then set actTitle to ""
                                 if actURL is missing value then set actURL to ""
-                                if outStr is not "" then set outStr to outStr & recSep
-                                set outStr to outStr & "1" & sep & actTitle & sep & actURL
+                                set hasAct to true
                             on error errMsg number errNum
                                 if errNum is -1743 or errNum is -1744 then error errMsg number errNum
                             end try
@@ -1061,12 +1146,21 @@ public final class NowPlayingDetector: @unchecked Sendable {
                                 end try
                                 if tTitle is missing value then set tTitle to ""
                                 if tURL is missing value then set tURL to ""
+                                set isAct to "0"
+                                if hasAct and wIdx is 1 and tURL is actURL and tTitle is actTitle then
+                                    set isAct to "1"
+                                    set hasAct to false
+                                end if
                                 if outStr is not "" then set outStr to outStr & recSep
-                                set outStr to outStr & "0" & sep & tTitle & sep & tURL
+                                set outStr to outStr & isAct & sep & (wIdx as string) & sep & (tIdx as string) & sep & tTitle & sep & tURL
                             on error errMsg number errNum
                                 if errNum is -1743 or errNum is -1744 then error errMsg number errNum
                             end try
                         end repeat
+                        if hasAct and wIdx is 1 then
+                            if outStr is not "" then set outStr to outStr & recSep
+                            set outStr to outStr & "1" & sep & "1" & sep & "0" & sep & actTitle & sep & actURL
+                        end if
                     on error errMsg number errNum
                         if errNum is -1743 or errNum is -1744 then error errMsg number errNum
                     end try
@@ -1079,12 +1173,21 @@ public final class NowPlayingDetector: @unchecked Sendable {
         """
 
         guard let output = executeScriptOnQueue(script, bundleID: bundleID) else {
-            return nil
+            return .none(hint: nil)
         }
-        return selectBestBrowserTrack(fromScriptOutput: output, fallbackAppName: fallbackAppName)
+        return resolveBrowserOutputOnQueue(
+            output,
+            bundleID: bundleID,
+            isSafari: false,
+            fallbackAppName: fallbackAppName,
+            isPlayingAudio: isPlayingAudio
+        )
     }
 
-    private func querySafariOnQueue(fallbackAppName: String) -> DetectedTrack? {
+    private func querySafariOnQueue(
+        fallbackAppName: String,
+        isPlayingAudio: Bool
+    ) -> BrowserQueryOutcome {
         let script = """
         if application id "\(Self.safariBundleID)" is running then
             tell application id "\(Self.safariBundleID)"
@@ -1103,6 +1206,7 @@ public final class NowPlayingDetector: @unchecked Sendable {
                     try
                         set w to window wIdx
                         set curTabIndex to 0
+                        set sawAct to false
                         try
                             set curTabIndex to index of current tab of w
                         on error errMsg number errNum
@@ -1134,13 +1238,39 @@ public final class NowPlayingDetector: @unchecked Sendable {
                                 if tTitle is missing value then set tTitle to ""
                                 if tURL is missing value then set tURL to ""
                                 set isAct to "0"
-                                if wIdx is 1 and tIdx is curTabIndex then set isAct to "1"
+                                if wIdx is 1 and tIdx is curTabIndex then
+                                    set isAct to "1"
+                                    set sawAct to true
+                                end if
                                 if outStr is not "" then set outStr to outStr & recSep
-                                set outStr to outStr & isAct & sep & tTitle & sep & tURL
+                                set outStr to outStr & isAct & sep & (wIdx as string) & sep & (tIdx as string) & sep & tTitle & sep & tURL
                             on error errMsg number errNum
                                 if errNum is -1743 or errNum is -1744 then error errMsg number errNum
                             end try
                         end repeat
+                        if wIdx is 1 and (not sawAct) and curTabIndex > 0 and curTabIndex <= tabCount then
+                            try
+                                set curT to tab curTabIndex of w
+                                set curTitle to ""
+                                set curURL to ""
+                                try
+                                    set curTitle to name of curT
+                                on error errMsg number errNum
+                                    if errNum is -1743 or errNum is -1744 then error errMsg number errNum
+                                end try
+                                try
+                                    set curURL to URL of curT
+                                on error errMsg number errNum
+                                    if errNum is -1743 or errNum is -1744 then error errMsg number errNum
+                                end try
+                                if curTitle is missing value then set curTitle to ""
+                                if curURL is missing value then set curURL to ""
+                                if outStr is not "" then set outStr to outStr & recSep
+                                set outStr to outStr & "1" & sep & "1" & sep & (curTabIndex as string) & sep & curTitle & sep & curURL
+                            on error errMsg number errNum
+                                if errNum is -1743 or errNum is -1744 then error errMsg number errNum
+                            end try
+                        end if
                     on error errMsg number errNum
                         if errNum is -1743 or errNum is -1744 then error errMsg number errNum
                     end try
@@ -1153,39 +1283,358 @@ public final class NowPlayingDetector: @unchecked Sendable {
         """
 
         guard let output = executeScriptOnQueue(script, bundleID: Self.safariBundleID) else {
-            return nil
+            return .none(hint: nil)
         }
-        return selectBestBrowserTrack(fromScriptOutput: output, fallbackAppName: fallbackAppName)
+        return resolveBrowserOutputOnQueue(
+            output,
+            bundleID: Self.safariBundleID,
+            isSafari: true,
+            fallbackAppName: fallbackAppName,
+            isPlayingAudio: isPlayingAudio
+        )
     }
 
-    private func selectBestBrowserTrack(
-        fromScriptOutput output: String,
+    private func resolveBrowserOutputOnQueue(
+        _ output: String,
+        bundleID: String,
+        isSafari: Bool,
+        fallbackAppName: String,
+        isPlayingAudio: Bool
+    ) -> BrowserQueryOutcome {
+        let tabs = parseBrowserTabRecords(fromScriptOutput: output)
+        guard !tabs.isEmpty else { return .none(hint: nil) }
+
+        let musicTabs = tabs
+            .filter { BrowserTrackTitleParser.isMusicURL($0.url) }
+            .sorted { lhs, rhs in
+                let lhsScore = BrowserTrackTitleParser.musicURLPriority(lhs.url) + (lhs.isActiveFrontTab ? 10 : 0)
+                let rhsScore = BrowserTrackTitleParser.musicURLPriority(rhs.url) + (rhs.isActiveFrontTab ? 10 : 0)
+                if lhsScore != rhsScore {
+                    return lhsScore > rhsScore
+                }
+                if lhs.isActiveFrontTab != rhs.isActiveFrontTab {
+                    return lhs.isActiveFrontTab
+                }
+                return (lhs.windowIndex ?? Int.max, lhs.tabIndex ?? Int.max)
+                    < (rhs.windowIndex ?? Int.max, rhs.tabIndex ?? Int.max)
+            }
+
+        let jsCandidates = Array(musicTabs.prefix(Self.maxMediaSessionTabQueries)).filter {
+            $0.windowIndex != nil && $0.tabIndex != nil
+        }
+
+        var browserHint: String? = nil
+        var pausedTabKeys = Set<String>()
+        var allQueriedTabsPaused = false
+
+        if !jsCandidates.isEmpty {
+            let now = nowUptimeNs()
+            if let cooldownUntil = jsDisabledCooldownUntilNs[bundleID], now < cooldownUntil {
+                browserHint = Self.browserJavaScriptHint(bundleID: bundleID)
+            } else {
+                var attemptedCount = 0
+                var pausedCount = 0
+
+                for tab in jsCandidates {
+                    guard !deniedAutomationBundleIDs.contains(bundleID),
+                          let wIdx = tab.windowIndex,
+                          let tIdx = tab.tabIndex else {
+                        break
+                    }
+
+                    attemptedCount += 1
+                    let jsScript = buildMediaSessionAppleScript(
+                        bundleID: bundleID,
+                        isSafari: isSafari,
+                        windowIndex: wIdx,
+                        tabIndex: tIdx
+                    )
+
+                    guard let jsOutput = executeScriptResultOnQueue(jsScript, bundleID: bundleID) else {
+                        if deniedAutomationBundleIDs.contains(bundleID) {
+                            break
+                        }
+                        continue
+                    }
+
+                    switch parseMediaSessionResult(jsOutput, tabURL: tab.url, fallbackAppName: fallbackAppName) {
+                    case .track(let title, let artist, let album, let sourceApp, let artworkURL):
+                        jsDisabledCooldownUntilNs.removeValue(forKey: bundleID)
+                        return .playing(
+                            DetectedTrack(
+                                title: title,
+                                artist: artist,
+                                album: album,
+                                sourceApp: sourceApp,
+                                artworkURL: artworkURL
+                            ),
+                            hint: nil
+                        )
+
+                    case .paused:
+                        jsDisabledCooldownUntilNs.removeValue(forKey: bundleID)
+                        pausedCount += 1
+                        pausedTabKeys.insert("\(wIdx):\(tIdx)")
+
+                    case .jsError(let code, let message):
+                        if Self.isJavaScriptAppleEventsDisabledError(code: code, message: message) {
+                            jsDisabledCooldownUntilNs[bundleID] = nowUptimeNs() &+ Self.jsDisabledRetryCooldownNs
+                            let detail = message.isEmpty ? "JavaScript from Apple Events disabled" : message
+                            MeshLogger.shared.logRateLimited(
+                                key: "nowplaying.js.disabled.\(bundleID)",
+                                minIntervalSeconds: 60.0,
+                                level: .info,
+                                category: .system,
+                                "NowPlaying: JavaScript from Apple Events disabled in \(bundleID) (err=\(code)): \(detail)"
+                            )
+                            browserHint = Self.browserJavaScriptHint(bundleID: bundleID)
+                            break
+                        } else {
+                            let detail = message.isEmpty ? "unknown JS error" : message
+                            MeshLogger.shared.logRateLimited(
+                                key: "nowplaying.js.error.\(bundleID).\(code)",
+                                minIntervalSeconds: 60.0,
+                                level: .warning,
+                                category: .system,
+                                "NowPlaying: MediaSession JS error in \(bundleID) (err=\(code)): \(detail)"
+                            )
+                        }
+
+                    case .empty:
+                        jsDisabledCooldownUntilNs.removeValue(forKey: bundleID)
+                    }
+
+                    if browserHint != nil {
+                        break
+                    }
+                }
+
+                if attemptedCount > 0 && pausedCount == attemptedCount {
+                    allQueriedTabsPaused = true
+                    if attemptedCount == musicTabs.count {
+                        return .paused
+                    }
+                }
+            }
+        }
+
+        // Fallback 1: Parse track metadata from non-paused browser tab titles (works when JS is
+        // disabled, on sites that expose track info in document.title, or on a 3rd+ music tab).
+        let eligibleTabs = pausedTabKeys.isEmpty ? tabs : tabs.filter { tab in
+            guard let wIdx = tab.windowIndex, let tIdx = tab.tabIndex else { return true }
+            return !pausedTabKeys.contains("\(wIdx):\(tIdx)")
+        }
+        if let parsedTrack = selectBestBrowserTrack(fromTabs: eligibleTabs, fallbackAppName: fallbackAppName) {
+            return .playing(parsedTrack, hint: browserHint)
+        }
+
+        // Fallback 2: If the browser is actively outputting audio and a known music streaming tab
+        // is open (e.g. music.yandex.ru with catalog/SEO title while JS is disabled), show the
+        // streaming service name and palette instead of generic browser name, together with the
+        // JavaScript enable hint.
+        let eligibleMusicTabs = pausedTabKeys.isEmpty ? musicTabs : musicTabs.filter { tab in
+            guard let wIdx = tab.windowIndex, let tIdx = tab.tabIndex else { return true }
+            return !pausedTabKeys.contains("\(wIdx):\(tIdx)")
+        }
+        if isPlayingAudio,
+           !allQueriedTabsPaused,
+           let topMusicTab = eligibleMusicTabs.first,
+           let musicSourceName = BrowserTrackTitleParser.sourceAppName(forURL: topMusicTab.url) {
+            return .playing(
+                DetectedTrack(
+                    title: musicSourceName,
+                    artist: nil,
+                    album: nil,
+                    sourceApp: musicSourceName,
+                    artworkURL: nil
+                ),
+                hint: browserHint
+            )
+        }
+
+        if !pausedTabKeys.isEmpty {
+            return .paused
+        }
+
+        return .none(hint: browserHint)
+    }
+
+    private func buildMediaSessionAppleScript(
+        bundleID: String,
+        isSafari: Bool,
+        windowIndex: Int,
+        tabIndex: Int
+    ) -> String {
+        if isSafari {
+            let tabTarget = (tabIndex == 0)
+                ? "current tab of window \(windowIndex)"
+                : "tab \(tabIndex) of window \(windowIndex)"
+            return """
+            if application id "\(Self.safariBundleID)" is running then
+                tell application id "\(Self.safariBundleID)"
+                    try
+                        set res to do JavaScript "\(Self.mediaSessionJavaScript)" in \(tabTarget)
+                        if res is missing value then return ""
+                        return res as string
+                    on error errMsg number errNum
+                        if errNum is -1743 or errNum is -1744 then error errMsg number errNum
+                        return "__JS_ERR__:" & (errNum as string) & ":" & errMsg
+                    end try
+                end tell
+            end if
+            return ""
+            """
+        }
+
+        let tabTarget = (tabIndex == 0)
+            ? "active tab of window \(windowIndex)"
+            : "tab \(tabIndex) of window \(windowIndex)"
+        return """
+        if application id "\(bundleID)" is running then
+            tell application id "\(bundleID)"
+                try
+                    set res to execute \(tabTarget) javascript "\(Self.mediaSessionJavaScript)"
+                    if res is missing value then return ""
+                    return res as string
+                on error errMsg number errNum
+                    if errNum is -1743 or errNum is -1744 then error errMsg number errNum
+                    return "__JS_ERR__:" & (errNum as string) & ":" & errMsg
+                end try
+            end tell
+        end if
+        return ""
+        """
+    }
+
+    func parseMediaSessionResult(
+        _ rawOutput: String,
+        tabURL: String,
         fallbackAppName: String
-    ) -> DetectedTrack? {
-        guard !output.isEmpty else { return nil }
+    ) -> MediaSessionParseResult {
+        let trimmed = rawOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return .empty
+        }
+        if trimmed == "__PAUSED__" {
+            return .paused
+        }
+        if trimmed.hasPrefix("__JS_ERR__:") {
+            let remainder = String(trimmed.dropFirst("__JS_ERR__:".count))
+            if let colonIdx = remainder.firstIndex(of: ":") {
+                let codeStr = String(remainder[..<colonIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let message = String(remainder[remainder.index(after: colonIdx)...])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                return .jsError(code: Int(codeStr) ?? -1, message: message)
+            }
+            return .jsError(code: Int(remainder) ?? -1, message: remainder)
+        }
+
+        guard let data = trimmed.data(using: .utf8),
+              let payload = try? JSONDecoder().decode(MediaSessionPayload.self, from: data),
+              let title = sanitizeMetadataField(payload.t) else {
+            return .empty
+        }
+
+        let artist = sanitizeMetadataField(payload.a)
+        let album = sanitizeMetadataField(payload.al)
+        let normalizedArtwork = Self.normalizeMediaSessionArtworkURL(payload.img)
+        let artworkURL = validatedArtworkLocation(normalizedArtwork)
+        let sourceApp = BrowserTrackTitleParser.sourceAppName(forURL: tabURL) ?? fallbackAppName
+
+        return .track(
+            title: title,
+            artist: artist,
+            album: album,
+            sourceApp: sourceApp,
+            artworkURL: artworkURL
+        )
+    }
+
+    static func normalizeMediaSessionArtworkURL(_ raw: String?) -> String? {
+        guard let trimmed = nonEmptyTrimmed(raw) else { return nil }
+        if trimmed.hasPrefix("//") {
+            return "https:" + trimmed
+        }
+        return trimmed
+    }
+
+    static func isJavaScriptAppleEventsDisabledError(code: Int, message: String) -> Bool {
+        if code == 12 || code == -1708 {
+            return true
+        }
+        let lowered = message.lowercased()
+        return lowered.contains("javascript")
+            || lowered.contains("apple events")
+            || lowered.contains("разрешить javascript")
+    }
+
+    static func browserJavaScriptHint(bundleID: String) -> String {
+        if bundleID == safariBundleID {
+            return "Для трека и обложки в Safari включите: Разработка → Разрешить JavaScript из Apple Events"
+        }
+        let browserName = friendlyBrowserName(bundleID: bundleID, rawName: "браузере")
+        return "Для трека и обложки в \(browserName): Вид → Разработчикам → Разрешить JavaScript из Apple Events"
+    }
+
+    private func parseBrowserTabRecords(fromScriptOutput output: String) -> [BrowserTabRecord] {
+        guard !output.isEmpty else { return [] }
 
         let records = output.components(separatedBy: Self.recordSeparator)
-        var bestScore = Int.min
-        var bestTrack: ParsedBrowserTrack?
+        var parsed: [BrowserTabRecord] = []
+        parsed.reserveCapacity(records.count)
 
         for record in records {
             let fields = record.components(separatedBy: Self.fieldSeparator)
-            guard fields.count >= 3 else { continue }
-            let isActiveFrontTab = (fields[0] == "1")
-            let tabTitle = fields[1]
-            let tabURL = fields[2]
+            if fields.count >= 5,
+               let wIdx = Int(fields[1]), wIdx > 0,
+               let tIdx = Int(fields[2]), tIdx >= 0 {
+                let isActiveFrontTab = (fields[0] == "1")
+                let tabURL = fields[fields.count - 1]
+                let tabTitle = fields[3..<(fields.count - 1)].joined(separator: " ")
+                parsed.append(
+                    BrowserTabRecord(
+                        isActiveFrontTab: isActiveFrontTab,
+                        windowIndex: wIdx,
+                        tabIndex: tIdx,
+                        title: tabTitle,
+                        url: tabURL
+                    )
+                )
+            } else if fields.count >= 3 {
+                // Backward-compatible 3-field format (<isActive>\u{1F}<title>\u{1F}<url>)
+                parsed.append(
+                    BrowserTabRecord(
+                        isActiveFrontTab: fields[0] == "1",
+                        windowIndex: nil,
+                        tabIndex: nil,
+                        title: fields[1],
+                        url: fields[2]
+                    )
+                )
+            }
+        }
+        return parsed
+    }
 
+    private func selectBestBrowserTrack(
+        fromTabs tabs: [BrowserTabRecord],
+        fallbackAppName: String
+    ) -> DetectedTrack? {
+        var bestScore = Int.min
+        var bestTrack: ParsedBrowserTrack?
+
+        for tab in tabs {
             guard let parsed = BrowserTrackTitleParser.parse(
-                tabTitle: tabTitle,
-                urlString: tabURL.isEmpty ? nil : tabURL,
+                tabTitle: tab.title,
+                urlString: tab.url.isEmpty ? nil : tab.url,
                 fallbackAppName: fallbackAppName
             ) else {
                 continue
             }
 
-            let urlPriority = BrowserTrackTitleParser.musicURLPriority(tabURL)
+            let urlPriority = BrowserTrackTitleParser.musicURLPriority(tab.url)
             // Prefer dedicated music tabs over YouTube, breaking ties in favor of the active front tab
-            let activeBonus = isActiveFrontTab ? 10 : 0
+            let activeBonus = tab.isActiveFrontTab ? 10 : 0
             let artistBonus = (parsed.artist != nil) ? 1 : 0
             let score = urlPriority + activeBonus + artistBonus
 
@@ -1295,7 +1744,7 @@ public final class NowPlayingDetector: @unchecked Sendable {
         return nil
     }
 
-    private func friendlyBrowserName(bundleID: String, rawName: String) -> String {
+    static func friendlyBrowserName(bundleID: String, rawName: String) -> String {
         switch bundleID {
         case "com.google.Chrome": return "Google Chrome"
         case "ru.yandex.desktop.yandex-browser": return "Яндекс Браузер"
@@ -1328,7 +1777,7 @@ public final class NowPlayingDetector: @unchecked Sendable {
                    !isAppRunning(Self.safariBundleID) {
                     return sanitizeMetadataField(app.name) ?? app.name
                 }
-                return friendlyBrowserName(bundleID: scriptID, rawName: app.name)
+                return Self.friendlyBrowserName(bundleID: scriptID, rawName: app.name)
             }
         }
         return sanitizeMetadataField(app.name) ?? app.name

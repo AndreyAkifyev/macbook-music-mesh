@@ -13,6 +13,7 @@ struct MasterDashboardView: View {
     @State private var clickFeedbackToken: UInt64 = 0
     @State private var showDiagnostics: Bool = false
     @State private var isWindowVisible: Bool = true
+    @State private var isNowPlayingHintDismissed: Bool = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -106,6 +107,9 @@ struct MasterDashboardView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .trackWindowVisibility($isWindowVisible)
+        .onChange(of: coordinator.nowPlayingHint) { _ in
+            isNowPlayingHintDismissed = false
+        }
         .sheet(isPresented: $showDiagnostics) {
             DiagnosticsView(
                 coordinator: coordinator,
@@ -200,45 +204,92 @@ struct MasterDashboardView: View {
 
     @ViewBuilder
     private var nowPlayingCard: some View {
-        if let track = coordinator.masterNowPlaying {
-            MasterNowPlayingStripView(
-                track: track,
-                artworkData: coordinator.masterNowPlayingArtwork,
-                isWindowVisible: isWindowVisible,
-                isAudioActive: coordinator.isMasterRunning && !coordinator.masterMuted && track.isPlaying,
-                audioLevelProvider: { coordinator.sampleCurrentAudioLevels() }
-            )
-        } else if coordinator.isMasterRunning {
-            HStack(spacing: 8) {
-                Image(systemName: "music.note")
-                    .font(.caption.weight(.semibold))
-                    .foregroundColor(.secondary)
-                Text("Сейчас играет: ожидание музыки (Spotify / Яндекс Музыка)…")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                Button {
-                    coordinator.setNowPlayingSyncEnabled(false)
-                } label: {
-                    Image(systemName: "eye.slash")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundColor(.secondary)
+        let visibleHint: String? = isNowPlayingHintDismissed ? nil : coordinator.nowPlayingHint
+
+        if coordinator.masterNowPlaying != nil || coordinator.isMasterRunning || visibleHint != nil {
+            VStack(spacing: 6) {
+                if let track = coordinator.masterNowPlaying {
+                    MasterNowPlayingStripView(
+                        track: track,
+                        artworkData: coordinator.masterNowPlayingArtwork,
+                        isWindowVisible: isWindowVisible,
+                        isAudioActive: coordinator.isMasterRunning && !coordinator.masterMuted && track.isPlaying,
+                        audioLevelProvider: { coordinator.sampleCurrentAudioLevels() }
+                    )
+                } else if coordinator.isMasterRunning {
+                    HStack(spacing: 8) {
+                        Image(systemName: "music.note")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(.secondary)
+                        Text("Сейчас играет: ожидание музыки (Spotify / Яндекс Музыка)…")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Button {
+                            coordinator.setNowPlayingSyncEnabled(false)
+                        } label: {
+                            Image(systemName: "eye.slash")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundColor(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Скрыть и отключить трансляцию текущего трека на колонки")
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color(nsColor: .controlBackgroundColor))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+                    )
                 }
-                .buttonStyle(.plain)
-                .help("Скрыть и отключить трансляцию текущего трека на колонки")
+
+                if let hint = visibleHint {
+                    nowPlayingHintBanner(hint)
+                }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color(nsColor: .controlBackgroundColor))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke(Color.primary.opacity(0.08), lineWidth: 1)
-            )
         }
+    }
+
+    private func nowPlayingHintBanner(_ text: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "lightbulb.fill")
+                .font(.caption.weight(.semibold))
+                .foregroundColor(.orange)
+
+            Text(text)
+                .font(.caption)
+                .foregroundColor(.primary.opacity(0.9))
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Spacer(minLength: 4)
+
+            Button {
+                isNowPlayingHintDismissed = true
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundColor(.secondary)
+                    .padding(4)
+            }
+            .buttonStyle(.plain)
+            .help("Скрыть подсказку")
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 7)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(Color.orange.opacity(0.10))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .stroke(Color.orange.opacity(0.24), lineWidth: 1)
+        )
     }
 
     // MARK: - Quick Controls Card

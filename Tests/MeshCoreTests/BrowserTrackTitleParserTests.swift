@@ -480,4 +480,63 @@ struct BrowserTrackTitleParserTests {
         #expect(clamped?.title.count == BrowserTrackTitleParser.maxFieldLength)
         #expect(clamped?.artist?.count == BrowserTrackTitleParser.maxFieldLength)
     }
+
+    // MARK: - v1.1.2 sourceAppName(forURL:) & Yandex SEO Title Filtering
+
+    @Test("sourceAppName(forURL:) resolves all streaming services and returns nil for non-music URLs")
+    func sourceAppNameForURLMapping() {
+        #expect(BrowserTrackTitleParser.sourceAppName(forURL: "https://music.yandex.ru/home") == "Яндекс Музыка")
+        #expect(BrowserTrackTitleParser.sourceAppName(forURL: "https://music.yandex.com/album/42") == "Яндекс Музыка")
+        #expect(BrowserTrackTitleParser.sourceAppName(forURL: "https://music.yandex.kz/track/99") == "Яндекс Музыка")
+        #expect(BrowserTrackTitleParser.sourceAppName(forURL: "https://music.youtube.com/watch?v=abc") == "YouTube Music")
+        #expect(BrowserTrackTitleParser.sourceAppName(forURL: "https://www.youtube.com/watch?v=dQw4w9WgXcQ") == "YouTube")
+        #expect(BrowserTrackTitleParser.sourceAppName(forURL: "https://open.spotify.com/track/123") == "Spotify")
+        #expect(BrowserTrackTitleParser.sourceAppName(forURL: "https://soundcloud.com/artist/track") == "SoundCloud")
+        #expect(BrowserTrackTitleParser.sourceAppName(forURL: "https://vk.com/audios12345") == "VK Музыка")
+        #expect(BrowserTrackTitleParser.sourceAppName(forURL: "https://m.vk.com/music/playlist/1") == "VK Музыка")
+        #expect(BrowserTrackTitleParser.sourceAppName(forURL: "https://music.apple.com/us/album/test") == "Apple Music")
+        #expect(BrowserTrackTitleParser.sourceAppName(forURL: "https://www.deezer.com/en/track/456") == "Deezer")
+        #expect(BrowserTrackTitleParser.sourceAppName(forURL: "https://listen.tidal.com/album/123") == "TIDAL")
+        #expect(BrowserTrackTitleParser.sourceAppName(forURL: "https://artist.bandcamp.com/track/song") == "Bandcamp")
+
+        // Non-music and invalid inputs return nil
+        #expect(BrowserTrackTitleParser.sourceAppName(forURL: nil) == nil)
+        #expect(BrowserTrackTitleParser.sourceAppName(forURL: "") == nil)
+        #expect(BrowserTrackTitleParser.sourceAppName(forURL: "https://github.com/meshaudio/app") == nil)
+        #expect(BrowserTrackTitleParser.sourceAppName(forURL: "https://www.youtube.com/") == nil)
+        #expect(BrowserTrackTitleParser.sourceAppName(forURL: "https://vk.com/feed") == nil)
+    }
+
+    @Test("Rejects Yandex Music SEO and playlist marketing copy titles cleanly")
+    func rejectsYandexMusicSEOMarketingTitles() {
+        let yandexURL = "https://music.yandex.ru/users/yamusic-daily/playlists/12345"
+        let seoTitles = [
+            "Плейлист дня — слушайте бесплатно музыку онлайн на Яндекс Музыке",
+            "Яндекс Музыка — собираем музыку и подкасты для вас",
+            "Топ-100 хитов — слушать бесплатно",
+            "Плейлист — слушать онлайн на Яндекс Музыке бесплатно",
+            "Новинки недели — собираем музыку по вашему вкусу"
+        ]
+
+        for title in seoTitles {
+            let parsed = BrowserTrackTitleParser.parse(
+                tabTitle: title,
+                urlString: yandexURL,
+                fallbackAppName: "Google Chrome"
+            )
+            #expect(parsed == nil, "Expected nil for Yandex SEO title: \(title)")
+        }
+
+        // Real track with standard trailing ". Слушать онлайн на Яндекс Музыке" suffix still parses cleanly
+        let realTrack = BrowserTrackTitleParser.parse(
+            tabTitle: "Midnight City — M83. Слушать онлайн на Яндекс Музыке",
+            urlString: "https://music.yandex.ru/album/1/track/2",
+            fallbackAppName: "Google Chrome"
+        )
+        #expect(realTrack == ParsedBrowserTrack(
+            title: "Midnight City",
+            artist: "M83",
+            sourceApp: "Яндекс Музыка"
+        ))
+    }
 }

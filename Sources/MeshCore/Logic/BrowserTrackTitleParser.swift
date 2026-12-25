@@ -62,6 +62,15 @@ public enum BrowserTrackTitleParser {
         musicURLPriority(urlString) > 0
     }
 
+    /// Returns the streaming service display name (e.g. `"Яндекс Музыка"`, `"YouTube Music"`,
+    /// `"Spotify"`) for a recognized music URL, or `nil` for non-music or empty URLs.
+    public static func sourceAppName(forURL urlString: String?) -> String? {
+        guard let urlString, let service = detectServiceFromURL(urlString) else {
+            return nil
+        }
+        return service.displayName
+    }
+
     /// Returns a tab-selection priority score for `urlString`.
     ///
     /// Dedicated music streaming services score `100` (Bandcamp `90`),
@@ -397,7 +406,10 @@ public enum BrowserTrackTitleParser {
         ]
 
         if idleTitles.contains(lowered)
-            || lowered.contains("собираем музыку и подкасты")
+            || lowered.contains("собираем музыку")
+            || lowered.contains("слушайте бесплатно")
+            || lowered.contains("слушать бесплатно")
+            || lowered.contains("слушать онлайн на яндекс")
             || lowered.hasPrefix("яндекс музыка —")
             || lowered.hasPrefix("яндекс музыка –")
             || lowered.hasPrefix("яндекс музыка -")

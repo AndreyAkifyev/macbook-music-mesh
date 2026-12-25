@@ -762,4 +762,90 @@ struct MeshCoordinatorV11Tests {
         coordinator.mode = .client
         #expect(coordinator.sampleCurrentAudioLevels() == .silent)
     }
+
+    // MARK: - v1.1.2 Now Playing Browser Hint Propagation & Clearing
+
+    @Test("Master propagates nowPlayingHint equality-guarded and clears it on sync disable, nil update, and stopAll")
+    func nowPlayingHintPropagationAndClearing() {
+        let coordinator = MeshCoordinator()
+        let master = makePeer(name: "Studio Pro", deviceClass: .macBookPro, isMaster: true)
+        let air1 = makePeer(name: "Air 1", deviceClass: .macBookAir)
+        coordinator.configureMasterForTesting(masterIdentity: master, peers: [air1], isRunning: true)
+
+        #expect(coordinator.nowPlayingHint == nil)
+
+        let hintText = "Для трека и обложки в Google Chrome: Вид → Разработчикам → Разрешить JavaScript из Apple Events"
+        let yandexFallback = NowPlayingInfo(
+            title: "Яндекс Музыка",
+            sourceApp: "Яндекс Музыка",
+            accentPrimaryRGB: [255, 204, 0],
+            accentSecondaryRGB: [235, 94, 40]
+        )
+
+        var dispatchedCount = 0
+        coordinator.onMasterConfigDispatchForTesting = { _, _ in
+            dispatchedCount += 1
+        }
+
+        // 1. Applying update with hint sets nowPlayingHint and broadcasts track info
+        coordinator.applyNowPlayingUpdateForTesting(
+            NowPlayingUpdate(info: yandexFallback, artworkJPEG: nil, hint: hintText)
+        )
+        #expect(coordinator.nowPlayingHint == hintText)
+        #expect(coordinator.masterNowPlaying == yandexFallback)
+        #expect(dispatchedCount == 1)
+
+        // 2. Identical repeat update causes zero @Published churn and zero extra network broadcasts
+        var changeCount = 0
+        let cancellable = coordinator.objectWillChange.sink { _ in
+            changeCount += 1
+        }
+        defer { cancellable.cancel() }
+
+        dispatchedCount = 0
+        coordinator.applyNowPlayingUpdateForTesting(
+            NowPlayingUpdate(info: yandexFallback, artworkJPEG: nil, hint: hintText)
+        )
+        #expect(changeCount == 0)
+        #expect(dispatchedCount == 0)
+
+        // 3. Clearing hint when real track arrives updates nowPlayingHint to nil
+        let realTrack = NowPlayingInfo(
+            title: "Группа крови",
+            artist: "Кино",
+            sourceApp: "Яндекс Музыка"
+        )
+        coordinator.applyNowPlayingUpdateForTesting(
+            NowPlayingUpdate(info: realTrack, artworkJPEG: nil, hint: nil)
+        )
+        #expect(coordinator.nowPlayingHint == nil)
+        #expect(coordinator.masterNowPlaying == realTrack)
+
+        // 4. Re-setting hint and then disabling Now Playing sync clears nowPlayingHint immediately
+        coordinator.applyNowPlayingUpdateForTesting(
+            NowPlayingUpdate(info: yandexFallback, artworkJPEG: nil, hint: hintText)
+        )
+        #expect(coordinator.nowPlayingHint == hintText)
+
+        coordinator.setNowPlayingSyncEnabled(false)
+        #expect(coordinator.nowPlayingHint == nil)
+        #expect(coordinator.masterNowPlaying == nil)
+
+        // Updates arriving while sync is disabled are ignored
+        coordinator.applyNowPlayingUpdateForTesting(
+            NowPlayingUpdate(info: yandexFallback, artworkJPEG: nil, hint: hintText)
+        )
+        #expect(coordinator.nowPlayingHint == nil)
+
+        // 5. Re-enabling, applying hint, then calling stopAll() clears nowPlayingHint
+        coordinator.setNowPlayingSyncEnabled(true)
+        coordinator.applyNowPlayingUpdateForTesting(
+            NowPlayingUpdate(info: yandexFallback, artworkJPEG: nil, hint: hintText)
+        )
+        #expect(coordinator.nowPlayingHint == hintText)
+
+        coordinator.stopAll()
+        #expect(coordinator.nowPlayingHint == nil)
+        #expect(coordinator.masterNowPlaying == nil)
+    }
 }

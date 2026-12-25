@@ -461,6 +461,7 @@ final class MeshCoordinator: ObservableObject {
     @Published public var nowPlayingSyncEnabled: Bool = true
     @Published public private(set) var masterNowPlaying: NowPlayingInfo? = nil
     @Published public private(set) var masterNowPlayingArtwork: Data? = nil
+    @Published public private(set) var nowPlayingHint: String? = nil
 
     var canHostMaster: Bool {
         if #available(macOS 14.2, *) {
@@ -894,6 +895,9 @@ final class MeshCoordinator: ObservableObject {
         if masterNowPlayingArtwork != nil {
             masterNowPlayingArtwork = nil
         }
+        if nowPlayingHint != nil {
+            nowPlayingHint = nil
+        }
     }
 
     private func resetClientV11State() {
@@ -973,6 +977,9 @@ final class MeshCoordinator: ObservableObject {
         }
         if masterNowPlayingArtwork != nil {
             masterNowPlayingArtwork = nil
+        }
+        if nowPlayingHint != nil {
+            nowPlayingHint = nil
         }
 
         pendingNetworkConfigPushTask?.cancel()
@@ -1638,6 +1645,9 @@ final class MeshCoordinator: ObservableObject {
             if masterNowPlayingArtwork != nil {
                 masterNowPlayingArtwork = nil
             }
+            if nowPlayingHint != nil {
+                nowPlayingHint = nil
+            }
             if hadNowPlaying && isMasterRunning {
                 pushCurrentConfigs(testClickServerTimeNs: nil, includeArtwork: false)
             }
@@ -1646,6 +1656,10 @@ final class MeshCoordinator: ObservableObject {
 
     private func applyNowPlayingUpdate(_ update: NowPlayingUpdate) {
         guard nowPlayingSyncEnabled else { return }
+
+        if nowPlayingHint != update.hint {
+            nowPlayingHint = update.hint
+        }
 
         let prevInfo = masterNowPlaying
         let prevArtwork = masterNowPlayingArtwork
