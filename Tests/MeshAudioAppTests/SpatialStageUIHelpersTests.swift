@@ -494,6 +494,54 @@ struct SpatialStageUIHelpersTests {
         #expect(nanGuard[0].isFinite && nanGuard[0] >= 0.06 && nanGuard[0] <= 1.0)
     }
 
+    @Test("ClientVisualizerMath perceptual loudness boost makes moderate RMS visibly alive while keeping silence calm")
+    func clientVisualizerPerceptualBoostAndSilenceBaseline() {
+        // True silence (< 0.004) while active stays at calm symmetric studio baseline.
+        let activeSilent = ClientVisualizerMath.barHeights(
+            barCount: 16,
+            levels: .silent,
+            time: 3.7,
+            active: true
+        )
+        #expect(activeSilent.count == 16)
+        #expect(activeSilent.allSatisfy { $0.isFinite && $0 >= 0.06 && $0 <= 0.13 })
+        #expect(abs(activeSilent.first! - activeSilent.last!) < 1e-9)
+
+        let subThreshold = ClientVisualizerMath.barHeights(
+            barCount: 16,
+            levels: AudioLevelSnapshot(rmsLeft: 0.002, rmsRight: 0.002, bassEnergy: 0.002, peak: 0.003),
+            time: 5.1,
+            active: true
+        )
+        #expect(subThreshold.allSatisfy { $0.isFinite && $0 >= 0.06 && $0 <= 0.13 })
+
+        // Quiet-to-moderate RMS (0.08–0.15) produces clearly expressive equalizer heights.
+        let quietModerate = ClientVisualizerMath.barHeights(
+            barCount: 20,
+            levels: AudioLevelSnapshot(rmsLeft: 0.08, rmsRight: 0.08, bassEnergy: 0.08, peak: 0.12),
+            time: 1.2,
+            active: true
+        )
+        #expect(quietModerate.count == 20)
+        #expect(quietModerate.allSatisfy { $0.isFinite && $0 >= 0.06 && $0 <= 1.0 })
+        #expect((quietModerate.max() ?? 0) > 0.34)
+
+        let moderate = ClientVisualizerMath.barHeights(
+            barCount: 20,
+            levels: AudioLevelSnapshot(rmsLeft: 0.14, rmsRight: 0.14, bassEnergy: 0.15, peak: 0.22),
+            time: 1.2,
+            active: true
+        )
+        #expect(moderate.allSatisfy { $0.isFinite && $0 >= 0.06 && $0 <= 1.0 })
+        #expect((moderate.max() ?? 0) > 0.45)
+
+        let silentAvg = activeSilent.reduce(0, +) / Double(activeSilent.count)
+        let quietModerateAvg = quietModerate.reduce(0, +) / Double(quietModerate.count)
+        let moderateAvg = moderate.reduce(0, +) / Double(moderate.count)
+        #expect(quietModerateAvg > silentAvg + 0.12)
+        #expect(moderateAvg > quietModerateAvg)
+    }
+
     @Test("ClientVisualizerMath resolves ambient palette from track RGB or role accent fallback")
     func clientVisualizerAmbientPalette() {
         let trackWithRGB = NowPlayingInfo(

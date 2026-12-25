@@ -44,15 +44,36 @@ public enum ArtworkProcessor {
     public static let targetMaxJPEGBytes: Int = 24 * 1024
     /// Strict network request/resource timeout for remote artwork fetches.
     public static let fetchTimeoutSeconds: TimeInterval = 4.0
+    /// Strict network request/resource timeout for Spotify oEmbed metadata resolution.
+    public static let oEmbedTimeoutSeconds: TimeInterval = 3.0
+    /// Maximum Spotify oEmbed JSON response size in bytes (64 KiB).
+    public static let maxOEmbedResponseBytes: Int = 64 * 1024
 
     private static let paletteSampleDimension: Int = 16
     private static let maxAllowedSourceDimension: Int = 16_384
     private static let maxDecodeThumbnailDimension: Int = 2048
+    private static let maxSpotifyIDLength: Int = 64
+
+    private static let oEmbedQueryValueAllowedCharacters: CharacterSet = {
+        var set = CharacterSet.alphanumerics
+        set.insert(charactersIn: "-._~")
+        return set
+    }()
 
     private static let defaultFetchSession: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = fetchTimeoutSeconds
         config.timeoutIntervalForResource = fetchTimeoutSeconds
+        config.waitsForConnectivity = false
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: config)
+    }()
+
+    private static let defaultOEmbedSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = oEmbedTimeoutSeconds
+        config.timeoutIntervalForResource = oEmbedTimeoutSeconds
         config.waitsForConnectivity = false
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -209,6 +230,166 @@ public enum ArtworkProcessor {
             return processImageData(buffer, artworkID: artworkID)
         } catch {
             return nil
+        }
+    }
+
+    // MARK: - Spotify URI & oEmbed Artwork Resolution
+
+    private struct SpotifyOEmbedResponse: Decodable {
+        let thumbnail_url: String?
+    }
+
+    /// Converts a Spotify track or episode URI (or validated `open.spotify.com` web URL)
+    /// into a canonical `https://open.spotify.com/<track|episode>/<id>` URL string.
+    ///
+    /// Strictly validates that the Spotify identifier is ASCII alphanumeric with no path
+    /// traversal, extra path segments, or injection characters.
+    public static func spotifyTrackWebURL(fromTrackURI trackURI: String) -> String? {
+        let trimmed = trackURI.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let lowered = trimmed.lowercased()
+        if lowered.hasPrefix("spotify:") {
+            let parts = trimmed.split(separator: ":", omittingEmptySubsequences: false)
+            guard parts.count == 3 else { return nil }
+            let kind = parts[1].lowercased()
+            let identifier = String(parts[2])
+            guard (kind == "track" || kind == "episode"),
+                  isValidSpotifyIdentifier(identifier) else {
+                return nil
+            }
+            return "https://open.spotify.com/\(kind)/\(identifier)"
+        }
+
+        guard lowered.hasPrefix("https://"),
+              let components = URLComponents(string: trimmed),
+              components.scheme?.lowercased() == "https",
+              components.host?.lowercased() == "open.spotify.com",
+              components.user == nil,
+              components.password == nil,
+              components.port == nil else {
+            return nil
+        }
+
+        let rawPath = components.percentEncodedPath
+        guard !rawPath.contains(".."),
+              !rawPath.contains("%"),
+              !rawPath.contains("\\") else {
+            return nil
+        }
+
+        let segments = rawPath.split(separator: "/", omittingEmptySubsequences: false)
+        // Expect exact "/track/<id>" or "/episode/<id>" -> ["", kind, id]
+        guard segments.count == 3, segments[0].isEmpty else {
+            return nil
+        }
+        let kind = segments[1].lowercased()
+        let identifier = String(segments[2])
+        guard (kind == "track" || kind == "episode"),
+              isValidSpotifyIdentifier(identifier) else {
+            return nil
+        }
+        return "https://open.spotify.com/\(kind)/\(identifier)"
+    }
+
+    /// Builds the Spotify oEmbed endpoint URL (`https://open.spotify.com/oembed?url=...`)
+    /// for a validated Spotify track/episode URI or web URL.
+    public static func spotifyOEmbedURL(forTrackURI trackURI: String) -> URL? {
+        guard let webURL = spotifyTrackWebURL(fromTrackURI: trackURI),
+              let encodedWebURL = webURL.addingPercentEncoding(withAllowedCharacters: oEmbedQueryValueAllowedCharacters) else {
+            return nil
+        }
+        return URL(string: "https://open.spotify.com/oembed?url=\(encodedWebURL)")
+    }
+
+    /// Resolves a Spotify track/episode URI to its cover thumbnail HTTP(S) URL via
+    /// Spotify's public oEmbed endpoint with a strict 3.0-second timeout and 64 KiB cap.
+    public static func resolveSpotifyOEmbedArtworkURL(
+        trackURI: String,
+        session: URLSession? = nil
+    ) async -> String? {
+        guard let endpointURL = spotifyOEmbedURL(forTrackURI: trackURI) else {
+            return nil
+        }
+
+        var request = URLRequest(
+            url: endpointURL,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            timeoutInterval: oEmbedTimeoutSeconds
+        )
+        request.httpMethod = "GET"
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+
+        let activeSession = session ?? defaultOEmbedSession
+
+        do {
+            let (asyncBytes, response) = try await activeSession.bytes(for: request)
+            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                return nil
+            }
+            if response.expectedContentLength > Int64(maxOEmbedResponseBytes) {
+                return nil
+            }
+
+            let initialCapacity: Int
+            if response.expectedContentLength > 0 {
+                initialCapacity = min(Int(response.expectedContentLength), maxOEmbedResponseBytes)
+            } else {
+                initialCapacity = 2048
+            }
+
+            var buffer = Data()
+            buffer.reserveCapacity(initialCapacity)
+
+            for try await byte in asyncBytes {
+                if Task.isCancelled {
+                    return nil
+                }
+                if buffer.count >= maxOEmbedResponseBytes {
+                    return nil
+                }
+                buffer.append(byte)
+            }
+
+            guard !buffer.isEmpty else { return nil }
+            let payload = try JSONDecoder().decode(SpotifyOEmbedResponse.self, from: buffer)
+            guard let rawThumbnail = payload.thumbnail_url?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  let thumbURL = URL(string: rawThumbnail),
+                  let scheme = thumbURL.scheme?.lowercased(),
+                  scheme == "https" || scheme == "http",
+                  let host = thumbURL.host,
+                  !host.isEmpty else {
+                return nil
+            }
+            return rawThumbnail
+        } catch {
+            return nil
+        }
+    }
+
+    /// Resolves a Spotify track/episode URI via oEmbed and downloads/processes its cover image.
+    public static func fetchAndProcessSpotifyURI(
+        _ trackURI: String,
+        session: URLSession? = nil
+    ) async -> ProcessedArtwork? {
+        guard let thumbnailURL = await resolveSpotifyOEmbedArtworkURL(
+            trackURI: trackURI,
+            session: session
+        ) else {
+            return nil
+        }
+        return await fetchAndProcess(urlString: thumbnailURL, session: session)
+    }
+
+    private static func isValidSpotifyIdentifier(_ value: String) -> Bool {
+        guard !value.isEmpty, value.count <= maxSpotifyIDLength else {
+            return false
+        }
+        return value.unicodeScalars.allSatisfy { scalar in
+            let v = scalar.value
+            return (v >= 0x30 && v <= 0x39)      // 0-9
+                || (v >= 0x41 && v <= 0x5A)      // A-Z
+                || (v >= 0x61 && v <= 0x7A)      // a-z
         }
     }
 

@@ -74,7 +74,17 @@ enum ClientVisualizerMath {
         let peak = sanitizeUnit(Double(levels.peak))
         let stereoAvg = (rmsL + rmsR) * 0.5
         let overallEnergy = max(stereoAvg, peak * 0.65, bass * 0.75)
-        let baseFloor = overallEnergy > 0.008 ? 0.14 : 0.08
+
+        // Keep true silence (< 0.004) at a calm symmetric studio baseline without jitter.
+        if overallEnergy < 0.004 {
+            return (0..<count).map { index in
+                let u = count > 1 ? Double(index) / Double(count - 1) : 0.5
+                let distFromCenter = abs(u - 0.5) * 2.0
+                return 0.08 + 0.04 * cos(distFromCenter * .pi * 0.5)
+            }
+        }
+
+        let baseFloor = 0.12
 
         return (0..<count).map { index in
             let u = count > 1 ? Double(index) / Double(count - 1) : 0.5
@@ -91,13 +101,16 @@ enum ClientVisualizerMath {
                 stereoEnergy * 0.92 + bass * 0.65 * bassWeight,
                 peak * 0.68 * sparkleWeight
             )
+            let raw = min(1.0, max(0.0, bandSource))
 
             // Smooth deterministic per-bar harmonic ripple at 18 fps.
             let freq = 4.6 + Double((index * 5) % 7) * 0.65
             let phase = Double(index) * 0.78
             let wave = 0.74 + 0.26 * sin(safeTime * freq + phase)
 
-            let perceptual = sqrt(max(0.0, bandSource)) * 1.18 * centerEnvelope * wave
+            // Perceptual loudness boost makes quiet/moderate tracks visibly alive while staying bounded.
+            let boosted = raw >= 0.004 ? min(1.0, pow(raw, 0.55) * 1.45) : 0.0
+            let perceptual = boosted * centerEnvelope * wave
             let clamped = min(1.0, max(baseFloor, perceptual))
             return clamped.isFinite ? clamped : baseFloor
         }
@@ -380,18 +393,23 @@ struct ClientView: View {
                 Text("Колонка")
                     .font(.headline)
                     .foregroundColor(isDarkStudio ? .white : .primary)
+                    .lineLimit(1)
             }
+            .fixedSize()
 
             HStack(spacing: 5) {
                 Text(coordinator.localIdentity.deviceClass.displayName)
                     .font(.caption.weight(.semibold))
                     .foregroundColor(isDarkStudio ? .white.opacity(0.92) : .primary)
+                    .lineLimit(1)
+                    .fixedSize()
                 Text("·")
                     .foregroundColor(isDarkStudio ? .white.opacity(0.45) : .secondary)
                 Text(coordinator.localIdentity.name)
                     .font(.caption)
                     .foregroundColor(isDarkStudio ? .white.opacity(0.72) : .secondary)
                     .lineLimit(1)
+                    .truncationMode(.tail)
             }
             .padding(.horizontal, 9)
             .padding(.vertical, 4)
@@ -403,8 +421,9 @@ struct ClientView: View {
                 Capsule()
                     .stroke(isDarkStudio ? Color.white.opacity(0.14) : Color.primary.opacity(0.08), lineWidth: 1)
             )
+            .layoutPriority(-1)
 
-            Spacer()
+            Spacer(minLength: 4)
 
             if isConnected {
                 Button {
@@ -415,6 +434,7 @@ struct ClientView: View {
                             .font(.caption.weight(.semibold))
                         Text("Вечеринка")
                             .font(.caption.weight(.semibold))
+                            .lineLimit(1)
                     }
                     .foregroundColor(.white)
                     .padding(.horizontal, 10)
@@ -427,8 +447,10 @@ struct ClientView: View {
                         Capsule()
                             .stroke(palette.primary.opacity(0.58), lineWidth: 1)
                     )
+                    .fixedSize()
                 }
                 .buttonStyle(.plain)
+                .fixedSize()
                 .help("Развернуть чистый экран умной колонки с крупным треком и визуализатором")
             }
 
@@ -489,14 +511,17 @@ struct ClientView: View {
                     .font(.caption2.weight(.semibold))
                 Text(title)
                     .font(.caption.weight(.medium))
+                    .lineLimit(1)
             }
             .foregroundColor(.white.opacity(0.92))
             .padding(.horizontal, 9)
             .padding(.vertical, 4.5)
             .background(Capsule().fill(Color.white.opacity(0.10)))
             .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.75))
+            .fixedSize()
         }
         .buttonStyle(.plain)
+        .fixedSize()
         .help(helpText)
     }
 
@@ -972,6 +997,7 @@ struct ClientView: View {
                     Text("Вы — \(activeRoleName)")
                         .font(.caption.weight(.bold))
                         .foregroundColor(.white)
+                        .lineLimit(1)
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
@@ -983,12 +1009,15 @@ struct ClientView: View {
                     .font(.caption.weight(.medium))
                     .foregroundColor(.white.opacity(0.68))
                     .lineLimit(1)
+                    .truncationMode(.tail)
+                    .layoutPriority(-1)
 
                 if coordinator.clientVolumeLocked {
                     if coordinator.clientSyncedMuted {
                         Text("🔇 Мастер")
                             .font(.caption2.weight(.semibold))
                             .foregroundColor(.orange)
+                            .lineLimit(1)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 4)
                             .background(Capsule().fill(Color.orange.opacity(0.18)))
@@ -998,6 +1027,7 @@ struct ClientView: View {
                         Text("🔒 \(pct)%")
                             .font(.caption2.monospacedDigit().weight(.semibold))
                             .foregroundColor(.white.opacity(0.90))
+                            .lineLimit(1)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 4)
                             .background(Capsule().fill(Color.white.opacity(0.11)))
@@ -1025,25 +1055,22 @@ struct ClientView: View {
                         )
                 }
                 .buttonStyle(.plain)
+                .fixedSize()
                 .help(coordinator.clientLocalMuted ? "Включить звук на этом Mac" : "Выключить звук на этом Mac")
 
                 Button {
                     showDiagnostics = true
                 } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "waveform.path.ecg")
-                            .font(.caption2.weight(.semibold))
-                        Text("Диагностика")
-                            .font(.caption.weight(.medium))
-                    }
-                    .foregroundColor(.white.opacity(0.86))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4.5)
-                    .background(Capsule().fill(Color.white.opacity(0.10)))
-                    .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 0.75))
+                    Image(systemName: "waveform.path.ecg")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.white.opacity(0.88))
+                        .frame(width: 28, height: 24)
+                        .background(Capsule().fill(Color.white.opacity(0.10)))
+                        .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 0.75))
                 }
                 .buttonStyle(.plain)
-                .help("Открыть окно диагностики, сетевых метрик и логов")
+                .fixedSize()
+                .help("Открыть диагностику")
 
                 Button {
                     isPartyMode = false
@@ -1053,14 +1080,17 @@ struct ClientView: View {
                             .font(.caption2.weight(.semibold))
                         Text("Выйти")
                             .font(.caption.weight(.semibold))
+                            .lineLimit(1)
                     }
                     .foregroundColor(.white)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 4.5)
                     .background(Capsule().fill(Color.white.opacity(0.16)))
                     .overlay(Capsule().stroke(Color.white.opacity(0.26), lineWidth: 0.85))
+                    .fixedSize()
                 }
                 .buttonStyle(.plain)
+                .fixedSize()
                 .keyboardShortcut(.cancelAction)
                 .help("Выйти из режима «Вечеринка» (Esc)")
             }

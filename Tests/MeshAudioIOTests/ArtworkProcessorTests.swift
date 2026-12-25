@@ -263,7 +263,7 @@ struct ArtworkProcessorTests {
                 ]
             },
             appleScriptRunner: { _, bundleID in
-                guard bundleID == "com.spotify.client" else { return .failed(-1) }
+                guard bundleID == "com.spotify.client" else { return .failed(-1, "") }
                 return .success("PLAYING\(sep)Instant Crush\(sep)Daft Punk\(sep)Random Access Memories\(sep)\(artURL)")
             },
             artworkFetcher: { _ in
@@ -328,7 +328,7 @@ struct ArtworkProcessorTests {
                 ]
             },
             appleScriptRunner: { _, bundleID in
-                guard bundleID == "com.google.Chrome" else { return .failed(-1) }
+                guard bundleID == "com.google.Chrome" else { return .failed(-1, "") }
                 let tabs = [
                     "1\(sep)GitHub — PR #14\(sep)https://github.com/org/repo/pull/14",
                     "0\(sep)Daft Punk - Something About Us - YouTube\(sep)https://www.youtube.com/watch?v=123",
@@ -758,7 +758,7 @@ struct ArtworkProcessorTests {
                     )
                 ]
             },
-            appleScriptRunner: { _, _ in .failed(-1) },
+            appleScriptRunner: { _, _ in .failed(-1, "") },
             artworkFetcher: { _ in nil }
         )
         reentrantDetector.onUpdate = { _ in
@@ -766,5 +766,532 @@ struct ArtworkProcessorTests {
         }
         reentrantDetector.start(allowedPIDsProvider: { nil })
         reentrantDetector.pollOnceForTesting()
+    }
+
+    // MARK: - v1.1.1 Spotify oEmbed, DistributedNotificationCenter & TCC -1744 Tests
+
+    @Test("spotifyTrackWebURL converts valid Spotify track/episode URIs and rejects invalid or malicious inputs")
+    func spotifyTrackWebURLValidation() {
+        #expect(
+            ArtworkProcessor.spotifyTrackWebURL(fromTrackURI: "spotify:track:4cOdK2wGLETKBW3PvgPWqT")
+                == "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT"
+        )
+        #expect(
+            ArtworkProcessor.spotifyTrackWebURL(fromTrackURI: "spotify:episode:512ojhOuo1ktJprKbVcKyQ")
+                == "https://open.spotify.com/episode/512ojhOuo1ktJprKbVcKyQ"
+        )
+        #expect(
+            ArtworkProcessor.spotifyTrackWebURL(fromTrackURI: "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT")
+                == "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT"
+        )
+        #expect(
+            ArtworkProcessor.spotifyTrackWebURL(
+                fromTrackURI: "https://open.spotify.com/episode/512ojhOuo1ktJprKbVcKyQ?si=abcdef1234"
+            ) == "https://open.spotify.com/episode/512ojhOuo1ktJprKbVcKyQ"
+        )
+
+        // oEmbed URL percent-encodes the canonical web URL
+        let oEmbedURL = ArtworkProcessor.spotifyOEmbedURL(forTrackURI: "spotify:track:4cOdK2wGLETKBW3PvgPWqT")
+        #expect(
+            oEmbedURL?.absoluteString
+                == "https://open.spotify.com/oembed?url=https%3A%2F%2Fopen.spotify.com%2Ftrack%2F4cOdK2wGLETKBW3PvgPWqT"
+        )
+
+        // Invalid & malicious inputs must be rejected
+        let invalidInputs = [
+            "",
+            "   ",
+            "spotify:track:",
+            "spotify:playlist:37i9dQZF1DXcBWIGoYBM5M",
+            "spotify:track:../etc/passwd",
+            "spotify:track:abc/def",
+            "spotify:track:abc?foo=bar",
+            "spotify:track:abc:extra",
+            "spotify:track:" + String(repeating: "a", count: 65),
+            "http://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT",
+            "https://evil.example.com/track/4cOdK2wGLETKBW3PvgPWqT",
+            "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT/extra",
+            "https://open.spotify.com/track/../admin",
+            "https://open.spotify.com/track/abc%2Fdef",
+            "https://user@open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT",
+            "https://open.spotify.com/album/4cOdK2wGLETKBW3PvgPWqT",
+            "file:///etc/passwd"
+        ]
+        for input in invalidInputs {
+            #expect(
+                ArtworkProcessor.spotifyTrackWebURL(fromTrackURI: input) == nil,
+                "Expected nil for invalid URI: \(input)"
+            )
+        }
+    }
+
+    @Test("resolveSpotifyOEmbedArtworkURL parses thumbnail_url and enforces status, size cap, and JSON validation")
+    func spotifyOEmbedResolutionAndEdgeCases() async throws {
+        let validThumbPNG = try #require(Self.makeSyntheticImageData(width: 160, height: 160, type: .png) { ctx, w, h in
+            ctx.setFillColor(red: 0.12, green: 0.84, blue: 0.38, alpha: 1.0)
+            ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        })
+
+        let suffix = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12)
+        let okTrackURI = "spotify:track:ok\(suffix)"
+        let errTrackURI = "spotify:track:err\(suffix)"
+        let oversizeHeaderURI = "spotify:track:hdr\(suffix)"
+        let oversizeBodyURI = "spotify:track:big\(suffix)"
+        let badJSONURI = "spotify:track:bad\(suffix)"
+        let badSchemeURI = "spotify:track:file\(suffix)"
+
+        let okEndpoint = try #require(ArtworkProcessor.spotifyOEmbedURL(forTrackURI: okTrackURI)?.absoluteString)
+        let errEndpoint = try #require(ArtworkProcessor.spotifyOEmbedURL(forTrackURI: errTrackURI)?.absoluteString)
+        let oversizeHeaderEndpoint = try #require(ArtworkProcessor.spotifyOEmbedURL(forTrackURI: oversizeHeaderURI)?.absoluteString)
+        let oversizeBodyEndpoint = try #require(ArtworkProcessor.spotifyOEmbedURL(forTrackURI: oversizeBodyURI)?.absoluteString)
+        let badJSONEndpoint = try #require(ArtworkProcessor.spotifyOEmbedURL(forTrackURI: badJSONURI)?.absoluteString)
+        let badSchemeEndpoint = try #require(ArtworkProcessor.spotifyOEmbedURL(forTrackURI: badSchemeURI)?.absoluteString)
+
+        let thumbURL = "https://mock-artwork.test/spotify-thumb-\(suffix).png"
+
+        MockArtworkURLProtocol.register(
+            url: okEndpoint,
+            spec: .init(
+                statusCode: 200,
+                headers: ["Content-Type": "application/json"],
+                body: Data("{\"title\":\"Song\",\"thumbnail_url\":\"\(thumbURL)\"}".utf8)
+            )
+        )
+        MockArtworkURLProtocol.register(
+            url: thumbURL,
+            spec: .init(
+                statusCode: 200,
+                headers: ["Content-Length": "\(validThumbPNG.count)"],
+                body: validThumbPNG
+            )
+        )
+        MockArtworkURLProtocol.register(
+            url: errEndpoint,
+            spec: .init(statusCode: 500, headers: [:], body: Data("{\"thumbnail_url\":\"\(thumbURL)\"}".utf8))
+        )
+        MockArtworkURLProtocol.register(
+            url: oversizeHeaderEndpoint,
+            spec: .init(
+                statusCode: 200,
+                headers: ["Content-Length": "\(ArtworkProcessor.maxOEmbedResponseBytes + 1)"],
+                body: Data("{\"thumbnail_url\":\"\(thumbURL)\"}".utf8)
+            )
+        )
+        MockArtworkURLProtocol.register(
+            url: oversizeBodyEndpoint,
+            spec: .init(
+                statusCode: 200,
+                headers: [:],
+                body: Data(repeating: 0x20, count: ArtworkProcessor.maxOEmbedResponseBytes + 32)
+            )
+        )
+        MockArtworkURLProtocol.register(
+            url: badJSONEndpoint,
+            spec: .init(statusCode: 200, headers: [:], body: Data("{not-valid-json".utf8))
+        )
+        MockArtworkURLProtocol.register(
+            url: badSchemeEndpoint,
+            spec: .init(
+                statusCode: 200,
+                headers: [:],
+                body: Data("{\"thumbnail_url\":\"file:///etc/passwd\"}".utf8)
+            )
+        )
+
+        defer {
+            MockArtworkURLProtocol.unregister(url: okEndpoint)
+            MockArtworkURLProtocol.unregister(url: thumbURL)
+            MockArtworkURLProtocol.unregister(url: errEndpoint)
+            MockArtworkURLProtocol.unregister(url: oversizeHeaderEndpoint)
+            MockArtworkURLProtocol.unregister(url: oversizeBodyEndpoint)
+            MockArtworkURLProtocol.unregister(url: badJSONEndpoint)
+            MockArtworkURLProtocol.unregister(url: badSchemeEndpoint)
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockArtworkURLProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+
+        let resolved = await ArtworkProcessor.resolveSpotifyOEmbedArtworkURL(trackURI: okTrackURI, session: session)
+        #expect(resolved == thumbURL)
+
+        let endToEnd = await ArtworkProcessor.fetchAndProcessSpotifyURI(okTrackURI, session: session)
+        #expect(endToEnd != nil)
+        #expect(endToEnd?.jpegData.isEmpty == false)
+
+        #expect(await ArtworkProcessor.resolveSpotifyOEmbedArtworkURL(trackURI: errTrackURI, session: session) == nil)
+        #expect(await ArtworkProcessor.resolveSpotifyOEmbedArtworkURL(trackURI: oversizeHeaderURI, session: session) == nil)
+        #expect(await ArtworkProcessor.resolveSpotifyOEmbedArtworkURL(trackURI: oversizeBodyURI, session: session) == nil)
+        #expect(await ArtworkProcessor.resolveSpotifyOEmbedArtworkURL(trackURI: badJSONURI, session: session) == nil)
+        #expect(await ArtworkProcessor.resolveSpotifyOEmbedArtworkURL(trackURI: badSchemeURI, session: session) == nil)
+        #expect(await ArtworkProcessor.resolveSpotifyOEmbedArtworkURL(trackURI: "invalid://uri", session: session) == nil)
+    }
+
+    @Test("NowPlayingDetector handles Spotify & Apple Music DistributedNotifications with zero AppleScript calls, oEmbed fetch, pause clearing, and quit cleanup")
+    func detectorDistributedNotificationsFlow() async throws {
+        let trackURI = "spotify:track:4cOdK2wGLETKBW3PvgPWqT"
+        let expectedArtID = ArtworkProcessor.stableArtworkID(for: trackURI)
+        let artPNG = try #require(Self.makeSyntheticImageData(width: 128, height: 128, type: .png) { ctx, w, h in
+            ctx.setFillColor(red: 0.12, green: 0.85, blue: 0.42, alpha: 1.0)
+            ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        })
+        let processedArt = try #require(ArtworkProcessor.processImageData(artPNG, artworkID: expectedArtID))
+
+        final class Harness: @unchecked Sendable {
+            private let lock = NSLock()
+            var runningBundles: Set<String> = ["com.spotify.client", "com.apple.Music"]
+            var candidates: [NowPlayingDetector.CandidateApp] = [
+                NowPlayingDetector.CandidateApp(
+                    pid: 801,
+                    name: "Spotify",
+                    bundleIdentifier: "com.spotify.client",
+                    isPlayingAudio: true
+                )
+            ]
+            var scriptCalls: Int = 0
+            var fetchedArtworkLocations: [String] = []
+            var updates: [NowPlayingUpdate] = []
+
+            func isRunning(_ bundleID: String) -> Bool {
+                lock.withLock { runningBundles.contains(bundleID) }
+            }
+            func setRunning(_ bundleID: String, running: Bool) {
+                lock.withLock {
+                    if running {
+                        runningBundles.insert(bundleID)
+                    } else {
+                        runningBundles.remove(bundleID)
+                    }
+                }
+            }
+            func currentCandidates() -> [NowPlayingDetector.CandidateApp] {
+                lock.withLock { candidates }
+            }
+            func setCandidates(_ list: [NowPlayingDetector.CandidateApp]) {
+                lock.withLock { candidates = list }
+            }
+            func recordScriptCall() {
+                lock.withLock { scriptCalls += 1 }
+            }
+            func recordFetch(_ loc: String) {
+                lock.withLock { fetchedArtworkLocations.append(loc) }
+            }
+            func appendUpdate(_ u: NowPlayingUpdate) {
+                lock.withLock { updates.append(u) }
+            }
+            func snapshot() -> (scriptCalls: Int, fetched: [String], updates: [NowPlayingUpdate]) {
+                lock.withLock { (scriptCalls, fetchedArtworkLocations, updates) }
+            }
+        }
+        let harness = Harness()
+
+        let detector = NowPlayingDetector(
+            pollIntervalSeconds: 60.0,
+            audioAppsProvider: { _ in harness.currentCandidates() },
+            appleScriptRunner: { _, _ in
+                harness.recordScriptCall()
+                return .automationDenied
+            },
+            artworkFetcher: { location in
+                harness.recordFetch(location)
+                return processedArt
+            },
+            isAppRunning: { bundleID in
+                harness.isRunning(bundleID)
+            },
+            observeDistributedNotifications: true
+        )
+
+        detector.onUpdate = { harness.appendUpdate($0) }
+        detector.start(allowedPIDsProvider: { nil })
+        detector.drainQueueForTesting()
+
+        // 1. Spotify Playing notification updates track immediately & triggers oEmbed fetch with ZERO AppleScript calls!
+        detector.handleDistributedNotification(
+            name: "com.spotify.client.PlaybackStateChanged",
+            userInfo: [
+                "Player State": "Playing",
+                "Name": "Never Gonna Give You Up",
+                "Artist": "Rick Astley",
+                "Album": "Whenever You Need Somebody",
+                "Track ID": trackURI
+            ]
+        )
+
+        for _ in 0..<40 {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+            if harness.snapshot().updates.count >= 2 { break }
+        }
+        detector.drainQueueForTesting()
+
+        let afterSpotifyPlay = harness.snapshot()
+        #expect(afterSpotifyPlay.scriptCalls == 0)
+        #expect(afterSpotifyPlay.fetched == [trackURI])
+        #expect(afterSpotifyPlay.updates.count == 2)
+        #expect(afterSpotifyPlay.updates[0].info?.title == "Never Gonna Give You Up")
+        #expect(afterSpotifyPlay.updates[0].info?.artist == "Rick Astley")
+        #expect(afterSpotifyPlay.updates[0].info?.album == "Whenever You Need Somebody")
+        #expect(afterSpotifyPlay.updates[0].info?.sourceApp == "Spotify")
+        #expect(afterSpotifyPlay.updates[0].info?.artworkID == expectedArtID)
+        #expect(afterSpotifyPlay.updates[1].artworkJPEG == processedArt.jpegData)
+
+        // 2. Spotify Paused notification clears track immediately and suppresses "Spotify" audio fallback
+        detector.handleDistributedNotification(
+            name: "com.spotify.client.PlaybackStateChanged",
+            userInfo: [
+                "Player State": "Paused",
+                "Name": "Never Gonna Give You Up"
+            ]
+        )
+        detector.drainQueueForTesting()
+
+        let afterSpotifyPause = harness.snapshot()
+        #expect(afterSpotifyPause.scriptCalls == 0)
+        #expect(afterSpotifyPause.updates.last?.info == nil)
+
+        // 3. Spotify resumes, then quits -> cached distributed track is cleared on poll tick
+        detector.handleDistributedNotification(
+            name: "com.spotify.client.PlaybackStateChanged",
+            userInfo: [
+                "Player State": "Playing",
+                "Name": "Together Forever",
+                "Artist": "Rick Astley"
+            ]
+        )
+        detector.drainQueueForTesting()
+        #expect(harness.snapshot().updates.last?.info?.title == "Together Forever")
+
+        harness.setRunning("com.spotify.client", running: false)
+        harness.setCandidates([])
+        detector.pollOnceForTesting()
+        #expect(harness.snapshot().updates.last?.info == nil)
+
+        // When Spotify later reappears as a candidate without a new notification, old track must NOT resurrect
+        harness.setRunning("com.spotify.client", running: true)
+        harness.setCandidates([
+            NowPlayingDetector.CandidateApp(
+                pid: 802,
+                name: "Spotify",
+                bundleIdentifier: "com.spotify.client",
+                isPlayingAudio: true
+            )
+        ])
+        detector.pollOnceForTesting()
+        // Falls back to AppleScript (which returns .automationDenied) -> fallback "Spotify", NOT stale "Together Forever"
+        #expect(harness.snapshot().updates.last?.info?.title == "Spotify")
+        #expect(harness.snapshot().scriptCalls == 1)
+
+        // Even after Automation was denied for Spotify, a fresh DistributedNotification STILL works!
+        detector.handleDistributedNotification(
+            name: "com.spotify.client.PlaybackStateChanged",
+            userInfo: [
+                "Player State": "Playing",
+                "Name": "After Denial Track",
+                "Artist": "Artist X"
+            ]
+        )
+        detector.drainQueueForTesting()
+        #expect(harness.snapshot().updates.last?.info?.title == "After Denial Track")
+        #expect(harness.snapshot().scriptCalls == 1)
+
+        // 4. Apple Music Playing and Paused via DistributedNotificationCenter (zero AppleScript calls)
+        let scriptCallsBeforeAppleMusic = harness.snapshot().scriptCalls
+        harness.setCandidates([
+            NowPlayingDetector.CandidateApp(
+                pid: 901,
+                name: "Music",
+                bundleIdentifier: "com.apple.Music",
+                isPlayingAudio: true
+            )
+        ])
+        detector.handleDistributedNotification(
+            name: "com.apple.Music.playerInfo",
+            userInfo: [
+                "Player State": "Playing",
+                "Name": "Around the World",
+                "Artist": "Daft Punk",
+                "Album": "Homework"
+            ]
+        )
+        detector.drainQueueForTesting()
+
+        let afterAMPlay = harness.snapshot()
+        #expect(afterAMPlay.scriptCalls == scriptCallsBeforeAppleMusic)
+        #expect(afterAMPlay.updates.last?.info?.title == "Around the World")
+        #expect(afterAMPlay.updates.last?.info?.artist == "Daft Punk")
+        #expect(afterAMPlay.updates.last?.info?.album == "Homework")
+        #expect(afterAMPlay.updates.last?.info?.sourceApp == "Apple Music")
+
+        detector.handleDistributedNotification(
+            name: "com.apple.Music.playerInfo",
+            userInfo: [
+                "Player State": "Stopped"
+            ]
+        )
+        detector.drainQueueForTesting()
+        #expect(harness.snapshot().updates.last?.info == nil)
+        #expect(harness.snapshot().scriptCalls == scriptCallsBeforeAppleMusic)
+
+        detector.stop()
+    }
+
+    @Test("NowPlayingDetector classifies both -1743 and -1744 AppleScript errors as automationDenied")
+    func detectorClassifies1743And1744AsAutomationDenied() {
+        #expect(
+            NowPlayingDetector.classifyAppleScriptError(
+                errorNumber: -1743,
+                message: "Not authorized to send Apple events"
+            ) == .automationDenied
+        )
+        #expect(
+            NowPlayingDetector.classifyAppleScriptError(
+                errorNumber: -1744,
+                message: "User consent required"
+            ) == .automationDenied
+        )
+        #expect(
+            NowPlayingDetector.classifyAppleScriptError(
+                errorNumber: -600,
+                message: "Application isn't running"
+            ) == .failed(-600, "Application isn't running")
+        )
+    }
+
+    @Test("NowPlayingDetector emits Spotify/Apple Music notification immediately during CoreAudio lag while strictly respecting allowedPIDs, grace expiry, and stopped state")
+    func detectorDistributedNotificationCoreAudioLagAndAllowedPIDs() {
+        final class State: @unchecked Sendable {
+            private let lock = NSLock()
+            var allowedPIDs: Set<pid_t>? = nil
+            var candidates: [NowPlayingDetector.CandidateApp] = []
+            var updates: [NowPlayingUpdate] = []
+            var clockNs: UInt64 = 10_000_000_000
+
+            func setAllowed(_ pids: Set<pid_t>?) { lock.withLock { allowedPIDs = pids } }
+            func getAllowed() -> Set<pid_t>? { lock.withLock { allowedPIDs } }
+            func setCandidates(_ list: [NowPlayingDetector.CandidateApp]) { lock.withLock { candidates = list } }
+            func getCandidates() -> [NowPlayingDetector.CandidateApp] { lock.withLock { candidates } }
+            func appendUpdate(_ u: NowPlayingUpdate) { lock.withLock { updates.append(u) } }
+            func allUpdates() -> [NowPlayingUpdate] { lock.withLock { updates } }
+            func advanceClock(byNs delta: UInt64) { lock.withLock { clockNs += delta } }
+            func nowNs() -> UInt64 { lock.withLock { clockNs } }
+        }
+        let state = State()
+
+        let spotifyPID: pid_t = 9101
+        let chromePID: pid_t = 9102
+        let appleMusicPID: pid_t = 9103
+
+        let detector = NowPlayingDetector(
+            pollIntervalSeconds: 60.0,
+            audioAppsProvider: { _ in state.getCandidates() },
+            appleScriptRunner: { _, _ in .automationDenied },
+            artworkFetcher: { _ in nil },
+            isAppRunning: { bundleID in
+                bundleID == "com.spotify.client" || bundleID == "com.apple.Music"
+            },
+            pidBundleResolver: { pid in
+                switch pid {
+                case spotifyPID: return "com.spotify.client"
+                case chromePID: return "com.google.Chrome"
+                case appleMusicPID: return "com.apple.Music"
+                default: return nil
+                }
+            },
+            nowUptimeNs: { state.nowNs() },
+            observeDistributedNotifications: false
+        )
+        detector.onUpdate = { state.appendUpdate($0) }
+
+        // 0. Notification arriving BEFORE start() must be ignored and never leak into state.
+        detector.handleDistributedNotification(
+            name: "com.spotify.client.PlaybackStateChanged",
+            userInfo: [
+                "Player State": "Playing",
+                "Name": "Stale Before Start",
+                "Artist": "Ghost"
+            ]
+        )
+        detector.drainQueueForTesting()
+        #expect(state.allUpdates().isEmpty)
+
+        detector.start(allowedPIDsProvider: { state.getAllowed() })
+        detector.pollOnceForTesting()
+        #expect(state.allUpdates().isEmpty)
+
+        // 1. allowedPIDs == nil ("Весь звук"): Spotify Playing arrives BEFORE CoreAudio reports isPlayingAudio.
+        detector.handleDistributedNotification(
+            name: "com.spotify.client.PlaybackStateChanged",
+            userInfo: [
+                "Player State": "Playing",
+                "Name": "Instant Start Track",
+                "Artist": "Spotify Artist",
+                "Track ID": "spotify:track:4cOdK2wGLETKBW3PvgPWqT"
+            ]
+        )
+        detector.drainQueueForTesting()
+        #expect(state.allUpdates().last?.info?.title == "Instant Start Track")
+        #expect(state.allUpdates().last?.info?.sourceApp == "Spotify")
+
+        // 2. Restrict allowedPIDs to Chrome ONLY -> Spotify notification must be suppressed.
+        state.setAllowed([chromePID])
+        detector.pollOnceForTesting()
+        #expect(state.allUpdates().last?.info == nil)
+
+        // 3. Restrict allowedPIDs to Spotify's PID (even while CoreAudio candidates is still empty) -> emits immediately.
+        state.setAllowed([spotifyPID])
+        detector.pollOnceForTesting()
+        #expect(state.allUpdates().last?.info?.title == "Instant Start Track")
+
+        // 4. Both Spotify and Apple Music report Playing under allowedPIDs == nil:
+        //    most recent notification wins when neither has CoreAudio output yet,
+        //    and actively outputting CoreAudio player wins when one is outputting.
+        state.setAllowed(nil)
+        detector.handleDistributedNotification(
+            name: "com.apple.Music.playerInfo",
+            userInfo: [
+                "Player State": "Playing",
+                "Name": "Newer Apple Music Track",
+                "Artist": "Apple Artist"
+            ]
+        )
+        detector.drainQueueForTesting()
+        #expect(state.allUpdates().last?.info?.title == "Newer Apple Music Track")
+
+        state.setCandidates([
+            NowPlayingDetector.CandidateApp(
+                pid: spotifyPID,
+                name: "Spotify",
+                bundleIdentifier: "com.spotify.client",
+                isPlayingAudio: true
+            )
+        ])
+        detector.pollOnceForTesting()
+        #expect(state.allUpdates().last?.info?.title == "Instant Start Track")
+
+        // 5. Once CoreAudio stops outputting Spotify AND grace window expires for unconfirmed Apple Music,
+        //    neither lingers as a phantom track.
+        state.setCandidates([])
+        state.advanceClock(byNs: NowPlayingDetector.distributedCoreAudioLagGraceNs + 1_000_000)
+        detector.pollOnceForTesting()
+        #expect(state.allUpdates().last?.info == nil)
+
+        // 6. Stop detector and verify a late notification does not stick when restarted.
+        detector.stop()
+        detector.handleDistributedNotification(
+            name: "com.spotify.client.PlaybackStateChanged",
+            userInfo: [
+                "Player State": "Playing",
+                "Name": "Late After Stop"
+            ]
+        )
+        detector.drainQueueForTesting()
+
+        state.setCandidates([])
+        detector.start(allowedPIDsProvider: { nil })
+        detector.pollOnceForTesting()
+        #expect(state.allUpdates().last?.info?.title != "Late After Stop")
+
+        detector.stop()
     }
 }

@@ -38,19 +38,24 @@ public final class NowPlayingDetector: @unchecked Sendable {
     enum AppleScriptResult: Equatable, Sendable {
         case success(String)
         case automationDenied
-        case failed(Int)
+        case failed(Int, String)
     }
 
     typealias AudioAppsProvider = @Sendable (Set<pid_t>?) -> [CandidateApp]
     typealias AppleScriptRunner = @Sendable (_ source: String, _ bundleID: String) -> AppleScriptResult
     typealias ArtworkFetcher = @Sendable (_ urlString: String) async -> ProcessedArtwork?
     typealias AppRunningChecker = @Sendable (_ bundleID: String) -> Bool
+    typealias PIDBundleResolver = @Sendable (_ pid: pid_t) -> String?
+    typealias MonotonicNowProvider = @Sendable () -> UInt64
 
     // MARK: - Known Bundle Identifiers
 
     static let spotifyBundleID = "com.spotify.client"
     static let appleMusicBundleID = "com.apple.Music"
     static let safariBundleID = "com.apple.Safari"
+
+    static let spotifyPlaybackNotificationName = Notification.Name("com.spotify.client.PlaybackStateChanged")
+    static let appleMusicPlaybackNotificationName = Notification.Name("com.apple.Music.playerInfo")
 
     static let chromiumBundleIDs: Set<String> = [
         "com.google.Chrome",
@@ -73,6 +78,9 @@ public final class NowPlayingDetector: @unchecked Sendable {
     private static let maxArtworkCacheEntries = 12
     private static let maxMetadataFieldLength = 200
     private static let defaultPollIntervalSeconds: TimeInterval = 2.0
+    /// Grace window bridging the brief lag between a DistributedNotification "Playing" event
+    /// and CoreAudio flipping `isPlayingAudio` to `true` on track start/skip.
+    static let distributedCoreAudioLagGraceNs: UInt64 = 3_000_000_000
     private static let pollQueueKey = DispatchSpecificKey<UInt8>()
 
     // MARK: - Synchronized Public Callback
@@ -102,11 +110,17 @@ public final class NowPlayingDetector: @unchecked Sendable {
     private let appleScriptRunner: AppleScriptRunner
     private let artworkFetcher: ArtworkFetcher
     private let isAppRunning: AppRunningChecker
+    private let pidBundleResolver: PIDBundleResolver
+    private let nowUptimeNs: MonotonicNowProvider
+    private let observeDistributedNotifications: Bool
 
     private var timer: DispatchSourceTimer?
     private var isRunning: Bool = false
     private var isEnabled: Bool = true
     private var allowedPIDsProvider: (() -> Set<pid_t>?)?
+    private var distributedObservers: [NSObjectProtocol] = [] // Protected by stateLock for pollQueue + deinit safety
+    private var distributedState: [String: DistributedPlayerState] = [:]
+    private var distributedEventSequence: UInt64 = 0
 
     private var generation: UInt64 = 0
     private var lastEmittedUpdate = NowPlayingUpdate(info: nil, artworkJPEG: nil)
@@ -132,11 +146,21 @@ public final class NowPlayingDetector: @unchecked Sendable {
                 Self.runLiveAppleScript(source: source, bundleID: bundleID)
             },
             artworkFetcher: { urlString in
-                await ArtworkProcessor.fetchAndProcess(urlString: urlString)
+                if ArtworkProcessor.spotifyTrackWebURL(fromTrackURI: urlString) != nil {
+                    return await ArtworkProcessor.fetchAndProcessSpotifyURI(urlString)
+                }
+                return await ArtworkProcessor.fetchAndProcess(urlString: urlString)
             },
             isAppRunning: { bundleID in
                 Self.isBundleRunning(bundleID)
-            }
+            },
+            pidBundleResolver: { pid in
+                NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
+            },
+            nowUptimeNs: {
+                DispatchTime.now().uptimeNanoseconds
+            },
+            observeDistributedNotifications: true
         )
     }
 
@@ -145,17 +169,24 @@ public final class NowPlayingDetector: @unchecked Sendable {
         audioAppsProvider: @escaping AudioAppsProvider,
         appleScriptRunner: @escaping AppleScriptRunner,
         artworkFetcher: @escaping ArtworkFetcher,
-        isAppRunning: @escaping AppRunningChecker = { _ in true }
+        isAppRunning: @escaping AppRunningChecker = { _ in true },
+        pidBundleResolver: @escaping PIDBundleResolver = { _ in nil },
+        nowUptimeNs: @escaping MonotonicNowProvider = { DispatchTime.now().uptimeNanoseconds },
+        observeDistributedNotifications: Bool = false
     ) {
         self.pollIntervalSeconds = max(0.05, pollIntervalSeconds)
         self.audioAppsProvider = audioAppsProvider
         self.appleScriptRunner = appleScriptRunner
         self.artworkFetcher = artworkFetcher
         self.isAppRunning = isAppRunning
+        self.pidBundleResolver = pidBundleResolver
+        self.nowUptimeNs = nowUptimeNs
+        self.observeDistributedNotifications = observeDistributedNotifications
         self.pollQueue.setSpecific(key: Self.pollQueueKey, value: 1)
     }
 
     deinit {
+        unregisterDistributedObservers()
         timer?.setEventHandler {}
         timer?.cancel()
         timer = nil
@@ -178,6 +209,7 @@ public final class NowPlayingDetector: @unchecked Sendable {
 
             self.allowedPIDsProvider = allowedPIDsProvider
             self.isRunning = true
+            self.registerDistributedObserversLockedOnQueue()
 
             let newTimer = DispatchSource.makeTimerSource(queue: self.pollQueue)
             let intervalMs = max(50, Int((self.pollIntervalSeconds * 1000.0).rounded()))
@@ -199,6 +231,8 @@ public final class NowPlayingDetector: @unchecked Sendable {
     public func stop() {
         onPollQueueSync {
             generation &+= 1
+            unregisterDistributedObservers()
+            distributedState.removeAll()
             cancelTimerLockedOnQueue()
             cancelArtworkTaskLockedOnQueue()
             isRunning = false
@@ -252,6 +286,166 @@ public final class NowPlayingDetector: @unchecked Sendable {
         return pollQueue.sync(execute: block)
     }
 
+    // MARK: - Distributed Notifications (Permission-Free Spotify & Apple Music)
+
+    private struct DistributedPlayingRecord {
+        let track: DetectedTrack
+        let sequence: UInt64
+        let receivedUptimeNs: UInt64
+        var seenInCoreAudio: Bool
+    }
+
+    private enum DistributedPlayerState {
+        case playing(DistributedPlayingRecord)
+        case paused
+    }
+
+    private struct DistributedNotificationPayload: Sendable {
+        let bundleID: String
+        let sourceApp: String
+        let playerState: String
+        let name: String?
+        let artist: String?
+        let album: String?
+        let trackID: String?
+    }
+
+    /// Parses a `DistributedNotificationCenter` playback notification from Spotify or Apple Music
+    /// and immediately updates cached state and triggers a poll cycle on `pollQueue`.
+    ///
+    /// Kept `internal` so unit tests can exercise notification parsing and immediate propagation
+    /// deterministically without posting global system notifications.
+    func handleDistributedNotification(name: String, userInfo: [AnyHashable: Any]?) {
+        let target: (bundleID: String, sourceApp: String)
+        switch name {
+        case Self.spotifyPlaybackNotificationName.rawValue:
+            target = (Self.spotifyBundleID, "Spotify")
+        case Self.appleMusicPlaybackNotificationName.rawValue:
+            target = (Self.appleMusicBundleID, "Apple Music")
+        default:
+            return
+        }
+
+        guard let rawPlayerState = userInfo?["Player State"] as? String else {
+            return
+        }
+        let normalizedState = rawPlayerState
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard !normalizedState.isEmpty else { return }
+
+        let payload = DistributedNotificationPayload(
+            bundleID: target.bundleID,
+            sourceApp: target.sourceApp,
+            playerState: normalizedState,
+            name: userInfo?["Name"] as? String,
+            artist: userInfo?["Artist"] as? String,
+            album: userInfo?["Album"] as? String,
+            trackID: userInfo?["Track ID"] as? String
+        )
+
+        pollQueue.async { [weak self] in
+            self?.applyDistributedNotificationOnQueue(payload)
+        }
+    }
+
+    private func registerDistributedObserversLockedOnQueue() {
+        guard observeDistributedNotifications else { return }
+        unregisterDistributedObservers()
+
+        let center = DistributedNotificationCenter.default()
+        let names = [
+            Self.spotifyPlaybackNotificationName,
+            Self.appleMusicPlaybackNotificationName
+        ]
+        var newTokens: [NSObjectProtocol] = []
+        newTokens.reserveCapacity(names.count)
+        for notificationName in names {
+            let token = center.addObserver(
+                forName: notificationName,
+                object: nil,
+                queue: nil
+            ) { [weak self] notification in
+                self?.handleDistributedNotification(
+                    name: notification.name.rawValue,
+                    userInfo: notification.userInfo
+                )
+            }
+            newTokens.append(token)
+        }
+
+        stateLock.lock()
+        let previousTokens = distributedObservers
+        distributedObservers = newTokens
+        stateLock.unlock()
+
+        for observer in previousTokens {
+            center.removeObserver(observer)
+        }
+    }
+
+    private func unregisterDistributedObservers() {
+        stateLock.lock()
+        let observers = distributedObservers
+        distributedObservers.removeAll()
+        stateLock.unlock()
+
+        guard !observers.isEmpty else { return }
+        let center = DistributedNotificationCenter.default()
+        for observer in observers {
+            center.removeObserver(observer)
+        }
+    }
+
+    private func applyDistributedNotificationOnQueue(_ payload: DistributedNotificationPayload) {
+        // Ignore late in-flight notifications that raced with stop().
+        guard isRunning else { return }
+
+        switch payload.playerState {
+        case "playing":
+            guard let title = sanitizeMetadataField(payload.name) else {
+                distributedState.removeValue(forKey: payload.bundleID)
+                break
+            }
+            let artist = sanitizeMetadataField(payload.artist)
+            let album = sanitizeMetadataField(payload.album)
+            let artworkLocation: String?
+            if payload.bundleID == Self.spotifyBundleID,
+               let trackURI = sanitizeMetadataField(payload.trackID),
+               ArtworkProcessor.spotifyOEmbedURL(forTrackURI: trackURI) != nil {
+                artworkLocation = trackURI
+            } else {
+                artworkLocation = nil
+            }
+            let track = DetectedTrack(
+                title: title,
+                artist: artist,
+                album: album,
+                sourceApp: payload.sourceApp,
+                artworkURL: artworkLocation
+            )
+            distributedEventSequence &+= 1
+            distributedState[payload.bundleID] = .playing(
+                DistributedPlayingRecord(
+                    track: track,
+                    sequence: distributedEventSequence,
+                    receivedUptimeNs: nowUptimeNs(),
+                    seenInCoreAudio: false
+                )
+            )
+
+        case "paused", "stopped":
+            distributedState[payload.bundleID] = .paused
+
+        default:
+            return
+        }
+
+        if isEnabled {
+            performPollTickOnQueue()
+        }
+    }
+
     // MARK: - Poll Cycle
 
     private struct DetectedTrack {
@@ -267,13 +461,20 @@ public final class NowPlayingDetector: @unchecked Sendable {
             return
         }
 
+        // Clear cached distributed notification state for apps that have quit.
+        for bundleID in Array(distributedState.keys) where !isAppRunning(bundleID) {
+            distributedState.removeValue(forKey: bundleID)
+        }
+
         let allowedPIDs = allowedPIDsProvider?()
         if let allowedPIDs, allowedPIDs.isEmpty {
             handleNoActiveTrackOnQueue()
             return
         }
 
-        let candidates = audioAppsProvider(allowedPIDs)
+        var candidates = audioAppsProvider(allowedPIDs)
+        appendActiveDistributedCandidatesOnQueue(to: &candidates, allowedPIDs: allowedPIDs)
+
         guard !candidates.isEmpty else {
             handleNoActiveTrackOnQueue()
             return
@@ -283,6 +484,64 @@ public final class NowPlayingDetector: @unchecked Sendable {
             applyDetectedTrackOnQueue(detected)
         } else {
             handleNoActiveTrackOnQueue()
+        }
+    }
+
+    /// Bridges the brief CoreAudio `isPlayingAudio` lag right after Spotify / Apple Music posts
+    /// a `DistributedNotificationCenter` `.playing` event (up to `distributedCoreAudioLagGraceNs`),
+    /// while strictly honoring `allowedPIDs`. Once an app has been observed in CoreAudio and later
+    /// stops outputting audio—or if CoreAudio never confirms output within the grace window—it is
+    /// not resurrected as a phantom candidate.
+    private func appendActiveDistributedCandidatesOnQueue(
+        to candidates: inout [CandidateApp],
+        allowedPIDs: Set<pid_t>?
+    ) {
+        guard !distributedState.isEmpty else { return }
+
+        let existingBundles = Set(candidates.compactMap { normalizedScriptableBundleID(for: $0) })
+
+        // Mark any `.playing` distributed record that CoreAudio currently confirms as outputting audio.
+        for candidate in candidates where candidate.isPlayingAudio {
+            if let bundleID = normalizedScriptableBundleID(for: candidate),
+               case .playing(var record) = distributedState[bundleID],
+               !record.seenInCoreAudio {
+                record.seenInCoreAudio = true
+                distributedState[bundleID] = .playing(record)
+            }
+        }
+
+        let permittedBundles: Set<String>?
+        if let allowedPIDs {
+            var bundles = existingBundles
+            for pid in allowedPIDs {
+                if let normalized = Self.normalizedScriptableBundleID(forBundleID: pidBundleResolver(pid)) {
+                    bundles.insert(normalized)
+                }
+            }
+            permittedBundles = bundles
+        } else {
+            permittedBundles = nil
+        }
+
+        let now = nowUptimeNs()
+        for (bundleID, state) in distributedState {
+            guard case .playing(let record) = state else { continue }
+            guard !existingBundles.contains(bundleID) else { continue }
+            guard isAppRunning(bundleID) else { continue }
+            guard !record.seenInCoreAudio else { continue }
+            let elapsed = now >= record.receivedUptimeNs ? (now - record.receivedUptimeNs) : 0
+            guard elapsed <= Self.distributedCoreAudioLagGraceNs else { continue }
+            if let permittedBundles, !permittedBundles.contains(bundleID) {
+                continue
+            }
+            candidates.append(
+                CandidateApp(
+                    pid: 0,
+                    name: record.track.sourceApp,
+                    bundleIdentifier: bundleID,
+                    isPlayingAudio: false
+                )
+            )
         }
     }
 
@@ -304,11 +563,17 @@ public final class NowPlayingDetector: @unchecked Sendable {
 
     private func resolveTrackOnQueue(from candidates: [CandidateApp]) -> DetectedTrack? {
         // Prioritize dedicated scriptable music apps first, then browsers, then other playing apps.
+        // Within the same tier, prefer apps actively producing CoreAudio output, then most recent notification.
         let ordered = candidates.sorted { lhs, rhs in
             let lhsRank = candidatePriorityRank(lhs)
             let rhsRank = candidatePriorityRank(rhs)
             if lhsRank != rhsRank {
                 return lhsRank > rhsRank
+            }
+            let lhsSeq = distributedPlayingSequenceOnQueue(for: lhs)
+            let rhsSeq = distributedPlayingSequenceOnQueue(for: rhs)
+            if lhsSeq != rhsSeq {
+                return lhsSeq > rhsSeq
             }
             return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
         }
@@ -323,12 +588,28 @@ public final class NowPlayingDetector: @unchecked Sendable {
             guard queriedBundleIDs.insert(scriptBundleID).inserted else {
                 continue
             }
-            if deniedAutomationBundleIDs.contains(scriptBundleID) {
+            // Check in Swift BEFORE reading cached notifications or compiling/executing
+            // NSAppleScript so closed/uninstalled apps are never woken or queried.
+            guard isAppRunning(scriptBundleID) else {
+                distributedState.removeValue(forKey: scriptBundleID)
                 continue
             }
-            // Check in Swift BEFORE compiling/executing NSAppleScript so closed/uninstalled apps
-            // are never woken or queried.
-            guard isAppRunning(scriptBundleID) else {
+
+            // Priority 1 for Spotify & Apple Music: permission-free DistributedNotificationCenter state.
+            // Checked BEFORE `deniedAutomationBundleIDs` so notifications continue to work even if
+            // AppleEvents Automation was denied.
+            if scriptBundleID == Self.spotifyBundleID || scriptBundleID == Self.appleMusicBundleID,
+               let cachedState = distributedState[scriptBundleID] {
+                switch cachedState {
+                case .playing(let record):
+                    return record.track
+                case .paused:
+                    confirmedPausedBundleIDs.insert(scriptBundleID)
+                    continue
+                }
+            }
+
+            if deniedAutomationBundleIDs.contains(scriptBundleID) {
                 continue
             }
 
@@ -389,7 +670,7 @@ public final class NowPlayingDetector: @unchecked Sendable {
     private func applyDetectedTrackOnQueue(_ track: DetectedTrack) {
         let fallbackPalette = ArtworkProcessor.fallbackPalette(forSourceApp: track.sourceApp)
 
-        if let artworkURL = validatedHTTPArtworkURL(track.artworkURL) {
+        if let artworkURL = validatedArtworkLocation(track.artworkURL) {
             let artworkID = ArtworkProcessor.stableArtworkID(for: artworkURL)
             if activeArtworkID != artworkID {
                 lastFailedArtworkID = nil
@@ -561,6 +842,8 @@ public final class NowPlayingDetector: @unchecked Sendable {
                 set st to ""
                 try
                     set st to player state as string
+                on error errMsg number errNum
+                    if errNum is -1743 or errNum is -1744 then error errMsg number errNum
                 end try
                 if st is "playing" then
                     set sep to character id 31
@@ -570,15 +853,23 @@ public final class NowPlayingDetector: @unchecked Sendable {
                     set tArt to ""
                     try
                         set tName to name of current track
+                    on error errMsg number errNum
+                        if errNum is -1743 or errNum is -1744 then error errMsg number errNum
                     end try
                     try
                         set tArtist to artist of current track
+                    on error errMsg number errNum
+                        if errNum is -1743 or errNum is -1744 then error errMsg number errNum
                     end try
                     try
                         set tAlbum to album of current track
+                    on error errMsg number errNum
+                        if errNum is -1743 or errNum is -1744 then error errMsg number errNum
                     end try
                     try
                         set tArt to artwork url of current track
+                    on error errMsg number errNum
+                        if errNum is -1743 or errNum is -1744 then error errMsg number errNum
                     end try
                     if tName is missing value then set tName to ""
                     if tArtist is missing value then set tArtist to ""
@@ -633,6 +924,8 @@ public final class NowPlayingDetector: @unchecked Sendable {
                 set st to ""
                 try
                     set st to player state as string
+                on error errMsg number errNum
+                    if errNum is -1743 or errNum is -1744 then error errMsg number errNum
                 end try
                 if st is "playing" then
                     set sep to character id 31
@@ -641,12 +934,18 @@ public final class NowPlayingDetector: @unchecked Sendable {
                     set tAlbum to ""
                     try
                         set tName to name of current track
+                    on error errMsg number errNum
+                        if errNum is -1743 or errNum is -1744 then error errMsg number errNum
                     end try
                     try
                         set tArtist to artist of current track
+                    on error errMsg number errNum
+                        if errNum is -1743 or errNum is -1744 then error errMsg number errNum
                     end try
                     try
                         set tAlbum to album of current track
+                    on error errMsg number errNum
+                        if errNum is -1743 or errNum is -1744 then error errMsg number errNum
                     end try
                     if tName is missing value then set tName to ""
                     if tArtist is missing value then set tArtist to ""
@@ -706,6 +1005,8 @@ public final class NowPlayingDetector: @unchecked Sendable {
                 set winCount to 0
                 try
                     set winCount to count of windows
+                on error errMsg number errNum
+                    if errNum is -1743 or errNum is -1744 then error errMsg number errNum
                 end try
                 if winCount > 5 then set winCount to 5
                 set scanned to 0
@@ -719,19 +1020,27 @@ public final class NowPlayingDetector: @unchecked Sendable {
                                 set actURL to ""
                                 try
                                     set actTitle to title of actTab
+                                on error errMsg number errNum
+                                    if errNum is -1743 or errNum is -1744 then error errMsg number errNum
                                 end try
                                 try
                                     set actURL to URL of actTab
+                                on error errMsg number errNum
+                                    if errNum is -1743 or errNum is -1744 then error errMsg number errNum
                                 end try
                                 if actTitle is missing value then set actTitle to ""
                                 if actURL is missing value then set actURL to ""
                                 if outStr is not "" then set outStr to outStr & recSep
                                 set outStr to outStr & "1" & sep & actTitle & sep & actURL
+                            on error errMsg number errNum
+                                if errNum is -1743 or errNum is -1744 then error errMsg number errNum
                             end try
                         end if
                         set tabCount to 0
                         try
                             set tabCount to count of tabs of w
+                        on error errMsg number errNum
+                            if errNum is -1743 or errNum is -1744 then error errMsg number errNum
                         end try
                         repeat with tIdx from 1 to tabCount
                             if scanned >= 30 then exit repeat
@@ -742,16 +1051,24 @@ public final class NowPlayingDetector: @unchecked Sendable {
                                 set tURL to ""
                                 try
                                     set tTitle to title of t
+                                on error errMsg number errNum
+                                    if errNum is -1743 or errNum is -1744 then error errMsg number errNum
                                 end try
                                 try
                                     set tURL to URL of t
+                                on error errMsg number errNum
+                                    if errNum is -1743 or errNum is -1744 then error errMsg number errNum
                                 end try
                                 if tTitle is missing value then set tTitle to ""
                                 if tURL is missing value then set tURL to ""
                                 if outStr is not "" then set outStr to outStr & recSep
                                 set outStr to outStr & "0" & sep & tTitle & sep & tURL
+                            on error errMsg number errNum
+                                if errNum is -1743 or errNum is -1744 then error errMsg number errNum
                             end try
                         end repeat
+                    on error errMsg number errNum
+                        if errNum is -1743 or errNum is -1744 then error errMsg number errNum
                     end try
                     if scanned >= 30 then exit repeat
                 end repeat
@@ -777,6 +1094,8 @@ public final class NowPlayingDetector: @unchecked Sendable {
                 set winCount to 0
                 try
                     set winCount to count of windows
+                on error errMsg number errNum
+                    if errNum is -1743 or errNum is -1744 then error errMsg number errNum
                 end try
                 if winCount > 5 then set winCount to 5
                 set scanned to 0
@@ -786,10 +1105,14 @@ public final class NowPlayingDetector: @unchecked Sendable {
                         set curTabIndex to 0
                         try
                             set curTabIndex to index of current tab of w
+                        on error errMsg number errNum
+                            if errNum is -1743 or errNum is -1744 then error errMsg number errNum
                         end try
                         set tabCount to 0
                         try
                             set tabCount to count of tabs of w
+                        on error errMsg number errNum
+                            if errNum is -1743 or errNum is -1744 then error errMsg number errNum
                         end try
                         repeat with tIdx from 1 to tabCount
                             if scanned >= 30 then exit repeat
@@ -800,9 +1123,13 @@ public final class NowPlayingDetector: @unchecked Sendable {
                                 set tURL to ""
                                 try
                                     set tTitle to name of t
+                                on error errMsg number errNum
+                                    if errNum is -1743 or errNum is -1744 then error errMsg number errNum
                                 end try
                                 try
                                     set tURL to URL of t
+                                on error errMsg number errNum
+                                    if errNum is -1743 or errNum is -1744 then error errMsg number errNum
                                 end try
                                 if tTitle is missing value then set tTitle to ""
                                 if tURL is missing value then set tURL to ""
@@ -810,8 +1137,12 @@ public final class NowPlayingDetector: @unchecked Sendable {
                                 if wIdx is 1 and tIdx is curTabIndex then set isAct to "1"
                                 if outStr is not "" then set outStr to outStr & recSep
                                 set outStr to outStr & isAct & sep & tTitle & sep & tURL
+                            on error errMsg number errNum
+                                if errNum is -1743 or errNum is -1744 then error errMsg number errNum
                             end try
                         end repeat
+                    on error errMsg number errNum
+                        if errNum is -1743 or errNum is -1744 then error errMsg number errNum
                     end try
                     if scanned >= 30 then exit repeat
                 end repeat
@@ -891,11 +1222,19 @@ public final class NowPlayingDetector: @unchecked Sendable {
             if deniedAutomationBundleIDs.insert(bundleID).inserted {
                 MeshLogger.shared.info(
                     category: .system,
-                    "NowPlaying: Automation (AppleEvents) access denied for \(bundleID) (-1743); falling back to app name."
+                    "NowPlaying: Automation (AppleEvents) access denied for \(bundleID) (-1743/-1744); falling back to notifications/app name."
                 )
             }
             return nil
-        case .failed:
+        case .failed(let code, let message):
+            let detail = message.isEmpty ? "unknown error" : message
+            MeshLogger.shared.logRateLimited(
+                key: "nowplaying.applescript.fail.\(bundleID).\(code)",
+                minIntervalSeconds: 60.0,
+                level: .warning,
+                category: .system,
+                "NowPlaying: AppleScript failed for \(bundleID) (err=\(code)): \(detail)"
+            )
             return nil
         }
     }
@@ -907,12 +1246,20 @@ public final class NowPlayingDetector: @unchecked Sendable {
             return app.isPlayingAudio ? 10 : 0
         }
         if scriptID == Self.spotifyBundleID || scriptID == Self.appleMusicBundleID {
-            return 100
+            return app.isPlayingAudio ? 105 : 100
         }
         if Self.chromiumBundleIDs.contains(scriptID) || scriptID == Self.safariBundleID {
-            return 80
+            return app.isPlayingAudio ? 85 : 80
         }
         return 10
+    }
+
+    private func distributedPlayingSequenceOnQueue(for app: CandidateApp) -> UInt64 {
+        guard let scriptID = normalizedScriptableBundleID(for: app),
+              case .playing(let record) = distributedState[scriptID] else {
+            return 0
+        }
+        return record.sequence
     }
 
     private func normalizedScriptableBundleID(for app: CandidateApp) -> String? {
@@ -1032,6 +1379,17 @@ public final class NowPlayingDetector: @unchecked Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private func validatedArtworkLocation(_ value: String?) -> String? {
+        if let httpURL = validatedHTTPArtworkURL(value) {
+            return httpURL
+        }
+        guard let trimmed = Self.nonEmptyTrimmed(value),
+              ArtworkProcessor.spotifyOEmbedURL(forTrackURI: trimmed) != nil else {
+            return nil
+        }
+        return trimmed
+    }
+
     private func validatedHTTPArtworkURL(_ value: String?) -> String? {
         guard let trimmed = Self.nonEmptyTrimmed(value),
               trimmed.lowercased() != "missing value",
@@ -1147,23 +1505,32 @@ public final class NowPlayingDetector: @unchecked Sendable {
         }
     }
 
+    static func classifyAppleScriptError(errorNumber: Int, message: String) -> AppleScriptResult {
+        if errorNumber == -1743 || errorNumber == -1744 {
+            return .automationDenied
+        }
+        return .failed(errorNumber, message)
+    }
+
     private static func runLiveAppleScript(source: String, bundleID: String) -> AppleScriptResult {
         // Double-check in Swift before compiling NSAppleScript so we never trigger app launch
         // or terminology resolution errors for a closed/uninstalled app.
         guard isBundleRunning(bundleID) else {
-            return .failed(-600)
+            return .failed(-600, "Application is not running")
         }
         guard let appleScript = NSAppleScript(source: source) else {
-            return .failed(-1)
+            return .failed(-1, "Failed to initialize NSAppleScript")
         }
         var errorDict: NSDictionary?
         let descriptor = appleScript.executeAndReturnError(&errorDict)
         if let errorDict {
-            let errorNumber = (errorDict[NSAppleScript.errorNumber] as? Int) ?? -1
-            if errorNumber == -1743 {
-                return .automationDenied
-            }
-            return .failed(errorNumber)
+            let errorNumber = (errorDict[NSAppleScript.errorNumber] as? Int)
+                ?? (errorDict[NSAppleScript.errorNumber] as? NSNumber)?.intValue
+                ?? -1
+            let errorMessage = (errorDict[NSAppleScript.errorMessage] as? String)
+                ?? (errorDict[NSAppleScript.errorBriefMessage] as? String)
+                ?? ""
+            return classifyAppleScriptError(errorNumber: errorNumber, message: errorMessage)
         }
         return .success(descriptor.stringValue ?? "")
     }
