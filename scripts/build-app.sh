@@ -6,7 +6,7 @@ PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 DIST_DIR="${PROJECT_ROOT}/dist"
 APP_NAME="MeshAudio"
-APP_VERSION="${APP_VERSION:-1.0.0}"
+APP_VERSION="${APP_VERSION:-1.1.0}"
 APP_BUNDLE="${DIST_DIR}/${APP_NAME}.app"
 README_AIR_PATH="${DIST_DIR}/README_AIR.txt"
 
@@ -87,6 +87,8 @@ cat > "${PLIST_PATH}" <<EOF
     <string>MeshAudio использует захват системного аудио, чтобы синхронно передавать музыку на другие MacBook.</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>MeshAudio использует встроенный микрофон на Мастере для автоматической акустической калибровки задержек колонок.</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>MeshAudio запрашивает название текущего трека у Spotify или браузера (Яндекс Музыка), чтобы красиво отображать его на подключённых MacBook.</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>MeshAudio использует локальную сеть и Wi-Fi Direct (AWDL) для поиска MacBook и синхронного воспроизведения музыки.</string>
     <key>NSBonjourServices</key>
@@ -99,6 +101,7 @@ EOF
 
 plutil -lint "${PLIST_PATH}"
 plutil -extract NSMicrophoneUsageDescription raw "${PLIST_PATH}" > /dev/null
+plutil -extract NSAppleEventsUsageDescription raw "${PLIST_PATH}" > /dev/null
 
 echo "==> [5/6] Ad-hoc signing, verifying binary compatibility, and installing ${APP_BUNDLE}..."
 codesign --force --deep --sign - "${STAGED_APP}"

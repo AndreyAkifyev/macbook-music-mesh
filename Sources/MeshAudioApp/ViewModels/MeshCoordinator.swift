@@ -25,13 +25,14 @@ public enum AppMode: Equatable, Sendable {
 /// concurrent `onConfigUpdate` (network callback queue) and `setClientLocalMuted`
 /// (`@MainActor`) calls are strictly serialized and can never overwrite each other with
 /// stale mute or speaker configuration values.
-private final class ClientHotPathState: @unchecked Sendable {
+internal final class ClientHotPathState: @unchecked Sendable {
     private let lock: os_unfair_lock_t
     private var _localMuted: Bool = false
     private var _speakerConfig: SpeakerConfig = SpeakerConfig()
     private var _masterGainDb: Double = 0.0
     private var _masterMuted: Bool = false
     private var _calibrationBypassActive: Bool = false
+    private var _lastLocatePingID: UUID? = nil
 
     init(initialLocalMuted: Bool = false) {
         self.lock = UnsafeMutablePointer<os_unfair_lock>.allocate(capacity: 1)
@@ -78,6 +79,62 @@ private final class ClientHotPathState: @unchecked Sendable {
             calibrationBypassActive: _calibrationBypassActive
         )
         os_unfair_lock_unlock(lock)
+    }
+
+    /// Atomically deduplicates incoming locate pings on the network callback queue so the
+    /// audio chime schedules immediately without waiting for `@MainActor` and never replays.
+    /// Suppresses locate chimes while `calibrationBypassActive` is true.
+    func shouldTriggerLocatePing(_ ping: LocatePingCommand) -> Bool {
+        os_unfair_lock_lock(lock)
+        defer { os_unfair_lock_unlock(lock) }
+        if _lastLocatePingID == ping.id {
+            return false
+        }
+        _lastLocatePingID = ping.id
+        return !_calibrationBypassActive
+    }
+
+    /// Clears locate-ping deduplication state across client reconnects.
+    func resetLocatePingDeduplication() {
+        os_unfair_lock_lock(lock)
+        _lastLocatePingID = nil
+        os_unfair_lock_unlock(lock)
+    }
+}
+
+// MARK: - CaptureFilterShadowState
+
+/// Micro-locked shadow of Master's audio capture filter (`captureAllSystem` / `selectedAppPIDs`)
+/// so `NowPlayingDetector` can query permitted PIDs from its `.utility` queue without touching `@MainActor`.
+private final class CaptureFilterShadowState: @unchecked Sendable {
+    private let lock: os_unfair_lock_t
+    private var captureAllSystem: Bool
+    private var selectedAppPIDs: Set<pid_t>
+
+    init(captureAllSystem: Bool = true, selectedAppPIDs: Set<pid_t> = []) {
+        self.lock = UnsafeMutablePointer<os_unfair_lock>.allocate(capacity: 1)
+        self.lock.initialize(to: os_unfair_lock())
+        self.captureAllSystem = captureAllSystem
+        self.selectedAppPIDs = selectedAppPIDs
+    }
+
+    deinit {
+        lock.deinitialize(count: 1)
+        lock.deallocate()
+    }
+
+    func update(captureAllSystem: Bool, selectedAppPIDs: Set<pid_t>) {
+        os_unfair_lock_lock(lock)
+        self.captureAllSystem = captureAllSystem
+        self.selectedAppPIDs = selectedAppPIDs
+        os_unfair_lock_unlock(lock)
+    }
+
+    func allowedPIDs() -> Set<pid_t>? {
+        os_unfair_lock_lock(lock)
+        let result: Set<pid_t>? = captureAllSystem ? nil : selectedAppPIDs
+        os_unfair_lock_unlock(lock)
+        return result
     }
 }
 
@@ -391,6 +448,20 @@ final class MeshCoordinator: ObservableObject {
     @Published private(set) var calibrationError: String? = nil
     @Published private(set) var calibrationWarning: String? = nil
 
+    // Master Interactive 2D Sound Stage State (v1.1.0)
+    @Published public private(set) var stagePositions: [UUID: StageLayoutEngine.StagePoint] = [:]
+    @Published public private(set) var stageLayoutSnapshot: StageLayoutSnapshot = StageLayoutSnapshot(
+        nodes: [],
+        calibrated: false
+    )
+    @Published public private(set) var highlightedStageNodeId: UUID? = nil
+    @Published public private(set) var stageHighlightToken: UInt64 = 0
+
+    // Master Now Playing Sync State (v1.1.0)
+    @Published public var nowPlayingSyncEnabled: Bool = true
+    @Published public private(set) var masterNowPlaying: NowPlayingInfo? = nil
+    @Published public private(set) var masterNowPlayingArtwork: Data? = nil
+
     var canHostMaster: Bool {
         if #available(macOS 14.2, *) {
             return true
@@ -437,6 +508,13 @@ final class MeshCoordinator: ObservableObject {
     @Published private(set) var clientSyncedMuted: Bool = false
     @Published private(set) var clientVolumeRevertNotice: Bool = false
     @Published private(set) var activeClientCalibrationBypass: Bool = false
+
+    // Client Now Playing, Sound Stage & Locate Flash State (v1.1.0)
+    @Published public private(set) var clientNowPlaying: NowPlayingInfo? = nil
+    @Published public private(set) var clientNowPlayingArtwork: Data? = nil
+    @Published public private(set) var clientStageLayout: StageLayoutSnapshot? = nil
+    @Published public private(set) var clientLocateFlashActive: Bool = false
+    @Published public private(set) var clientLocateFlashToken: UInt64 = 0
 
     // MARK: Computed UI Helpers
 
@@ -564,6 +642,11 @@ final class MeshCoordinator: ObservableObject {
     private var masterPlayer: CoreAudioPlayer?
     private var masterVolumeController: SystemVolumeController?
     private var masterBroadcastPipeline: MasterAudioBroadcastPipeline?
+    private var nowPlayingDetector: NowPlayingDetector?
+    private let captureFilterShadow = CaptureFilterShadowState()
+    private var stageHighlightClearTask: Task<Void, Never>?
+    /// Optional test observer capturing every outgoing `ConfigUpdateMessage` dispatched by Master.
+    internal var onMasterConfigDispatchForTesting: ((UUID, ConfigUpdateMessage) -> Void)?
     /// Plain non-published peer telemetry mirror flushed into `telemetryStore` at 1 Hz.
     private var latestPeerTelemetry: [UUID: ClientTelemetry] = [:]
     private let peerTelemetryInbox = PeerTelemetryInbox()
@@ -608,6 +691,9 @@ final class MeshCoordinator: ObservableObject {
     private var clientTelemetryTimerTask: Task<Void, Never>?
     private var clientSessionGeneration: UInt64 = 0
     private var clientConnectionGeneration: UInt64 = 0
+    private var clientCachedArtworkID: String? = nil
+    private var lastHandledLocatePingID: UUID? = nil
+    private var clientLocateFlashTask: Task<Void, Never>?
 
     @available(macOS 14.2, *)
     private var processTapCapture: ProcessTapCapture? {
@@ -625,6 +711,21 @@ final class MeshCoordinator: ObservableObject {
             modelIdentifier: DeviceClass.currentModelIdentifier(),
             isMaster: false
         )
+    }
+
+    deinit {
+        masterStartupTask?.cancel()
+        masterTelemetryTimerTask?.cancel()
+        clientTelemetryTimerTask?.cancel()
+        stageHighlightClearTask?.cancel()
+        clientLocateFlashTask?.cancel()
+        pendingNetworkConfigPushTask?.cancel()
+        clientVolumeRevertNoticeTask?.cancel()
+        calibrationTask?.cancel()
+        if let detector = nowPlayingDetector {
+            detector.onUpdate = nil
+            detector.stop()
+        }
     }
 
     // MARK: Mode Navigation & Shutdown
@@ -698,6 +799,7 @@ final class MeshCoordinator: ObservableObject {
         activeClientMasterMuted = false
         activeClientLatencyMs = LatencyMode.music.targetLatencyMs
         activeClientCodec = .aac256
+        resetClientV11State()
         telemetryStore.reset()
         clientHotState = nil
 
@@ -769,6 +871,48 @@ final class MeshCoordinator: ObservableObject {
         telemetryStore.reset()
         statusBanner = nil
         resetCalibrationUIState()
+        resetMasterV11State()
+        resetClientV11State()
+    }
+
+    private func resetMasterV11State() {
+        stageHighlightClearTask?.cancel()
+        stageHighlightClearTask = nil
+        if highlightedStageNodeId != nil {
+            highlightedStageNodeId = nil
+        }
+        if !stagePositions.isEmpty {
+            stagePositions = [:]
+        }
+        let emptyStage = StageLayoutSnapshot(nodes: [], calibrated: false)
+        if stageLayoutSnapshot != emptyStage {
+            stageLayoutSnapshot = emptyStage
+        }
+        if masterNowPlaying != nil {
+            masterNowPlaying = nil
+        }
+        if masterNowPlayingArtwork != nil {
+            masterNowPlayingArtwork = nil
+        }
+    }
+
+    private func resetClientV11State() {
+        clientLocateFlashTask?.cancel()
+        clientLocateFlashTask = nil
+        if clientNowPlaying != nil {
+            clientNowPlaying = nil
+        }
+        if clientNowPlayingArtwork != nil {
+            clientNowPlayingArtwork = nil
+        }
+        clientCachedArtworkID = nil
+        if clientStageLayout != nil {
+            clientStageLayout = nil
+        }
+        if clientLocateFlashActive {
+            clientLocateFlashActive = false
+        }
+        lastHandledLocatePingID = nil
     }
 
     private func resetCalibrationUIState() {
@@ -811,6 +955,24 @@ final class MeshCoordinator: ObservableObject {
             volController.onMasterVolumeChanged = nil
             volController.stop()
             masterVolumeController = nil
+        }
+
+        stageHighlightClearTask?.cancel()
+        stageHighlightClearTask = nil
+        if highlightedStageNodeId != nil {
+            highlightedStageNodeId = nil
+        }
+
+        if let detector = nowPlayingDetector {
+            detector.onUpdate = nil
+            detector.stop()
+            nowPlayingDetector = nil
+        }
+        if masterNowPlaying != nil {
+            masterNowPlaying = nil
+        }
+        if masterNowPlayingArtwork != nil {
+            masterNowPlayingArtwork = nil
         }
 
         pendingNetworkConfigPushTask?.cancel()
@@ -863,6 +1025,7 @@ final class MeshCoordinator: ObservableObject {
         peerStabilityStates.removeAll()
         autoWeakWiFiBanner = nil
         telemetryStore.reset()
+        resetMasterV11State()
         statusBanner = nil
         errorMessage = message
     }
@@ -1063,7 +1226,29 @@ final class MeshCoordinator: ObservableObject {
 
         syncMasterVolumeControllerMode()
 
-        // Sync local player config cleanly once everything is up.
+        // 5. Start background Now Playing metadata & album art detector (off @MainActor).
+        syncCaptureFilterShadow()
+        let detector = NowPlayingDetector()
+        detector.setEnabled(nowPlayingSyncEnabled)
+        detector.onUpdate = { [weak self] update in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      self.masterSessionGeneration == generation,
+                      self.isMasterRunning,
+                      self.nowPlayingSyncEnabled else {
+                    return
+                }
+                self.applyNowPlayingUpdate(update)
+            }
+        }
+        let filterShadow = self.captureFilterShadow
+        detector.start(allowedPIDsProvider: {
+            filterShadow.allowedPIDs()
+        })
+        self.nowPlayingDetector = detector
+
+        // Sync local player config & Sound Stage cleanly once everything is up.
+        rebuildStageLayout(broadcastToPeers: false)
         applyMasterLocalPlayerConfig()
         startMasterTelemetryTimer(generation: generation)
 
@@ -1095,7 +1280,7 @@ final class MeshCoordinator: ObservableObject {
             localIPs = server?.localIPAddresses() ?? []
         }
 
-        replanAndSyncConfigs(wasBroadcastOnly: previousBroadcastOnly)
+        replanAndSyncConfigs(wasBroadcastOnly: previousBroadcastOnly, artworkRecipientPeerID: peer.id)
     }
 
     private func handlePeerDisconnected(_ peer: PeerIdentity) {
@@ -1164,7 +1349,10 @@ final class MeshCoordinator: ObservableObject {
     func setLayoutPreset(_ preset: LayoutPreset) {
         guard preset != layoutPreset else { return }
         layoutPreset = preset
-        replanAndSyncConfigs(wasBroadcastOnly: previousBroadcastOnly)
+        replanAndSyncConfigs(
+            wasBroadcastOnly: previousBroadcastOnly,
+            resetAllStagePositions: preset != .manual
+        )
     }
 
     func setCrossoverHz(_ hz: Double) {
@@ -1187,6 +1375,7 @@ final class MeshCoordinator: ObservableObject {
     func setMasterMuted(_ muted: Bool) {
         guard muted != masterMuted else { return }
         masterMuted = muted
+        rebuildStageLayout(broadcastToPeers: false)
         pushCurrentConfigs(testClickServerTimeNs: nil)
     }
 
@@ -1246,13 +1435,273 @@ final class MeshCoordinator: ObservableObject {
         if config.role != oldRole || config.hpfEnabled != oldHpf {
             layoutPreset = .manual
         }
+        let stageChanged = rebuildStageLayout(
+            broadcastToPeers: false,
+            resettingPeerIDs: config.role != oldRole ? [peerId] : []
+        )
 
-        if peerId == localIdentity.id {
+        if stageChanged || (isDiscreteChange && peerId == localIdentity.id) {
+            pushCurrentConfigs(testClickServerTimeNs: nil)
+        } else if peerId == localIdentity.id {
             applyMasterLocalPlayerConfig()
         } else if isDiscreteChange {
             sendSinglePeerConfigImmediately(peerId)
         } else {
             scheduleThrottledNetworkConfigPush(for: peerId)
+        }
+    }
+
+    // MARK: Master Interactive 2D Sound Stage, Locate Ping & Now Playing (v1.1.0)
+
+    /// Recomputes `stagePositions` (preserving user-dragged coordinates for active nodes and
+    /// pruning disconnected peers) and rebuilds `stageLayoutSnapshot`.
+    ///
+    /// - Returns: `true` if `stageLayoutSnapshot` changed.
+    @discardableResult
+    private func rebuildStageLayout(
+        broadcastToPeers: Bool,
+        resetAllPositions: Bool = false,
+        resettingPeerIDs: Set<UUID> = []
+    ) -> Bool {
+        let masterConfig = speakerConfigs[localIdentity.id] ?? SpeakerConfig(crossoverHz: crossoverHz)
+        let defaults = StageLayoutEngine.defaultPositions(
+            master: localIdentity,
+            masterConfig: masterConfig,
+            masterBroadcastOnly: masterBroadcastOnly,
+            peers: connectedPeers,
+            peerConfigs: speakerConfigs
+        )
+
+        var updatedPositions: [UUID: StageLayoutEngine.StagePoint] = [:]
+        updatedPositions.reserveCapacity(connectedPeers.count + 1)
+
+        if !resetAllPositions && !resettingPeerIDs.contains(localIdentity.id),
+           let existingMasterPos = stagePositions[localIdentity.id] {
+            updatedPositions[localIdentity.id] = existingMasterPos.clampedToStageBounds
+        } else if let defaultMasterPos = defaults[localIdentity.id] {
+            updatedPositions[localIdentity.id] = defaultMasterPos
+        }
+
+        var activeNodeIDs = Set<UUID>(minimumCapacity: connectedPeers.count + 1)
+        activeNodeIDs.insert(localIdentity.id)
+        for peer in connectedPeers {
+            activeNodeIDs.insert(peer.id)
+            if !resetAllPositions && !resettingPeerIDs.contains(peer.id),
+               let existingPos = stagePositions[peer.id] {
+                updatedPositions[peer.id] = existingPos.clampedToStageBounds
+            } else if let defaultPos = defaults[peer.id] {
+                updatedPositions[peer.id] = defaultPos
+            }
+        }
+
+        if stagePositions != updatedPositions {
+            stagePositions = updatedPositions
+        }
+
+        let activeCalibratedDelays = calibrationAppliedDelays.filter { activeNodeIDs.contains($0.key) }
+        let isCalibrated = !activeCalibratedDelays.isEmpty
+        let calibratedDelays: [UUID: Double]? = isCalibrated ? activeCalibratedDelays : nil
+
+        let snapshot = StageLayoutEngine.buildSnapshot(
+            master: localIdentity,
+            masterConfig: masterConfig,
+            masterMuted: masterMuted,
+            masterBroadcastOnly: masterBroadcastOnly,
+            peers: connectedPeers,
+            peerConfigs: speakerConfigs,
+            positions: updatedPositions,
+            calibratedDelaysMs: calibratedDelays,
+            isCalibrated: isCalibrated
+        )
+
+        let changed = stageLayoutSnapshot != snapshot
+        if changed {
+            stageLayoutSnapshot = snapshot
+        }
+
+        if broadcastToPeers && isMasterRunning {
+            pushCurrentConfigs(testClickServerTimeNs: nil, includeArtwork: false)
+        }
+
+        return changed
+    }
+
+    /// Moves a speaker node on the 2D Sound Stage.
+    ///
+    /// While `isFinished == false` (active 60 fps drag), only local `stagePositions` and
+    /// `stageLayoutSnapshot` update with zero network traffic. When `isFinished == true`,
+    /// client speakers dropped into a new horizontal zone automatically switch their channel
+    /// role (`.left` / `.full` / `.right`) while preserving HPF, crossover, gain, delay, and mute,
+    /// and the updated stage layout is broadcast once to peers without re-sending album artwork.
+    public func moveStageNode(
+        peerId: UUID,
+        to point: StageLayoutEngine.StagePoint,
+        isFinished: Bool
+    ) {
+        let isMasterNode = peerId == localIdentity.id
+        guard isMasterNode || connectedPeers.contains(where: { $0.id == peerId }) else {
+            return
+        }
+
+        let clamped = point.clampedToStageBounds
+        if stagePositions[peerId] != clamped {
+            stagePositions[peerId] = clamped
+        }
+
+        if !isFinished {
+            rebuildStageLayout(broadcastToPeers: false)
+            return
+        }
+
+        if !isMasterNode, var config = speakerConfigs[peerId] {
+            let suggested = StageLayoutEngine.suggestedRole(
+                forX: clamped.x,
+                currentRole: config.role,
+                isMaster: false
+            )
+            if suggested != config.role {
+                config.role = suggested
+                if layoutPreset != .manual {
+                    layoutPreset = .manual
+                }
+                speakerConfigs[peerId] = config
+                savedSpeakerConfigs[peerId] = config
+            }
+        }
+
+        rebuildStageLayout(broadcastToPeers: true)
+    }
+
+    /// Resets all Sound Stage nodes to their deterministic default positions and broadcasts
+    /// the updated layout to connected peers if anything changed.
+    public func resetStagePositions() {
+        let changed = rebuildStageLayout(broadcastToPeers: false, resetAllPositions: true)
+        if changed && isMasterRunning {
+            pushCurrentConfigs(testClickServerTimeNs: nil, includeArtwork: false)
+        }
+    }
+
+    /// Triggers a targeted harmonic locate chime and 2.2-second visual highlight on either
+    /// Master itself or a specific connected client speaker.
+    public func pingSpeaker(peerId: UUID) {
+        guard isMasterRunning && !isCalibrating else { return }
+        let isMasterNode = peerId == localIdentity.id
+        guard isMasterNode || connectedPeers.contains(where: { $0.id == peerId }) else {
+            return
+        }
+
+        highlightedStageNodeId = peerId
+        stageHighlightToken &+= 1
+        let expectedToken = stageHighlightToken
+        let expectedGen = masterSessionGeneration
+
+        stageHighlightClearTask?.cancel()
+        stageHighlightClearTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_200_000_000)
+            guard let self,
+                  !Task.isCancelled,
+                  self.masterSessionGeneration == expectedGen,
+                  self.stageHighlightToken == expectedToken else {
+                return
+            }
+            self.highlightedStageNodeId = nil
+            self.stageHighlightClearTask = nil
+        }
+
+        if isMasterNode {
+            let targetTimeNs = MonotonicClock.nowNs() &+ 50_000_000
+            masterPlayer?.scheduleLocateChime(atServerTimeNs: targetTimeNs)
+        } else {
+            let targetTimeNs = MonotonicClock.nowNs() &+ 120_000_000
+            let ping = LocatePingCommand(id: UUID(), serverTimeNs: targetTimeNs)
+            let msg = makeConfigMessage(
+                for: peerId,
+                testClickServerTimeNs: nil,
+                calibrationSweep: nil,
+                includeArtwork: false,
+                locatePing: ping
+            )
+            dispatchSingleConfig(msg, to: peerId)
+        }
+    }
+
+    /// Enables or disables broadcasting currently playing track metadata and album art to peers.
+    public func setNowPlayingSyncEnabled(_ enabled: Bool) {
+        guard enabled != nowPlayingSyncEnabled else { return }
+        nowPlayingSyncEnabled = enabled
+        nowPlayingDetector?.setEnabled(enabled)
+        if !enabled {
+            let hadNowPlaying = masterNowPlaying != nil || masterNowPlayingArtwork != nil
+            if masterNowPlaying != nil {
+                masterNowPlaying = nil
+            }
+            if masterNowPlayingArtwork != nil {
+                masterNowPlayingArtwork = nil
+            }
+            if hadNowPlaying && isMasterRunning {
+                pushCurrentConfigs(testClickServerTimeNs: nil, includeArtwork: false)
+            }
+        }
+    }
+
+    private func applyNowPlayingUpdate(_ update: NowPlayingUpdate) {
+        guard nowPlayingSyncEnabled else { return }
+
+        let prevInfo = masterNowPlaying
+        let prevArtwork = masterNowPlayingArtwork
+
+        guard let newInfo = update.info else {
+            let hadState = prevInfo != nil || prevArtwork != nil
+            if masterNowPlaying != nil {
+                masterNowPlaying = nil
+            }
+            if masterNowPlayingArtwork != nil {
+                masterNowPlayingArtwork = nil
+            }
+            if hadState && isMasterRunning {
+                pushCurrentConfigs(testClickServerTimeNs: nil, includeArtwork: false)
+            }
+            return
+        }
+
+        let sanitizedArtwork = ConfigUpdateMessage.sanitizeArtworkJPEG(update.artworkJPEG)
+        let infoChanged = prevInfo != newInfo
+        let artworkChanged = prevArtwork != sanitizedArtwork
+        let shouldSendArtwork = sanitizedArtwork != nil
+            && (artworkChanged || prevInfo?.artworkID != newInfo.artworkID)
+
+        if infoChanged {
+            masterNowPlaying = newInfo
+        }
+        if artworkChanged {
+            masterNowPlayingArtwork = sanitizedArtwork
+        }
+
+        if (infoChanged || artworkChanged) && isMasterRunning {
+            pushCurrentConfigs(testClickServerTimeNs: nil, includeArtwork: shouldSendArtwork)
+        }
+    }
+
+    private func syncCaptureFilterShadow() {
+        captureFilterShadow.update(
+            captureAllSystem: captureAllSystem,
+            selectedAppPIDs: selectedAppPIDs
+        )
+    }
+
+    /// Samples smoothed stereo output RMS, bass energy, and peak levels directly from the
+    /// active `CoreAudioPlayer` without mutating any `@Published` property.
+    ///
+    /// Safe to invoke at ~18 fps from a SwiftUI `Canvas` / `TimelineView`.
+    public func sampleCurrentAudioLevels() -> AudioLevelSnapshot {
+        switch mode {
+        case .master:
+            guard isMasterRunning else { return .silent }
+            return masterPlayer?.audioLevels() ?? .silent
+        case .client:
+            return clientPlayer?.audioLevels() ?? .silent
+        case .selecting:
+            return .silent
         }
     }
 
@@ -1282,9 +1731,13 @@ final class MeshCoordinator: ObservableObject {
         calibrationWarning = nil
         calibrationNoiseReport = nil
         calibrationResults = []
+        let hadAppliedDelays = !calibrationAppliedDelays.isEmpty
         calibrationAppliedDelays = [:]
         calibrationProgressText = ""
         calibrationProgressFraction = 0.0
+        if hadAppliedDelays {
+            rebuildStageLayout(broadcastToPeers: true)
+        }
 
         let activeSpeakers = activeCalibrationSpeakers
         guard activeSpeakers.count >= 2 else {
@@ -1351,6 +1804,7 @@ final class MeshCoordinator: ObservableObject {
         calibrationAppliedDelays = [:]
         preCalibrationDelays = nil
         calibrationWarning = nil
+        rebuildStageLayout(broadcastToPeers: false)
         pushCurrentConfigs(testClickServerTimeNs: nil)
     }
 
@@ -1365,6 +1819,7 @@ final class MeshCoordinator: ObservableObject {
         calibrationWarning = nil
         calibrationProgressText = ""
         calibrationProgressFraction = 0.0
+        rebuildStageLayout(broadcastToPeers: isMasterRunning)
     }
 
     private func executeAcousticCalibration(
@@ -1600,6 +2055,7 @@ final class MeshCoordinator: ObservableObject {
                 }
                 preCalibrationDelays = delaySnapshot
                 calibrationAppliedDelays = roundedApplied
+                rebuildStageLayout(broadcastToPeers: false)
 
                 let noisyNames = results.filter { $0.status == .tooNoisy }.map(\.peerName)
                 let skippedNames = results.filter { $0.status == .skipped }.map(\.peerName)
@@ -1663,6 +2119,7 @@ final class MeshCoordinator: ObservableObject {
         let pruned = selectedAppPIDs.intersection(activePIDs)
         if pruned != selectedAppPIDs {
             selectedAppPIDs = pruned
+            syncCaptureFilterShadow()
             if !captureAllSystem && isMasterRunning {
                 applyCaptureSourceChange()
             }
@@ -1673,6 +2130,7 @@ final class MeshCoordinator: ObservableObject {
     func setCaptureAllSystem(_ allSystem: Bool) {
         guard allSystem != captureAllSystem else { return }
         captureAllSystem = allSystem
+        syncCaptureFilterShadow()
         if !allSystem {
             refreshAudioApps()
         }
@@ -1686,6 +2144,7 @@ final class MeshCoordinator: ObservableObject {
         } else {
             selectedAppPIDs.insert(pid)
         }
+        syncCaptureFilterShadow()
         if !captureAllSystem {
             applyCaptureSourceChange()
         }
@@ -1747,8 +2206,12 @@ final class MeshCoordinator: ObservableObject {
         [localIdentity] + connectedPeers
     }
 
-    private func replanConfigsLocally(wasBroadcastOnly: Bool) {
+    private func replanConfigsLocally(
+        wasBroadcastOnly: Bool,
+        resetAllStagePositions: Bool = false
+    ) {
         let peers = orderedMasterPeers()
+        let previousRoles = speakerConfigs.mapValues(\.role)
 
         // Merge live configs with saved trims so temporarily reconnecting speakers retain gain/delay.
         var existing = savedSpeakerConfigs
@@ -1766,14 +2229,38 @@ final class MeshCoordinator: ObservableObject {
         )
 
         speakerConfigs = planned
+        var resetIDs: Set<UUID> = []
         for (id, cfg) in planned {
             savedSpeakerConfigs[id] = cfg
+            if let oldRole = previousRoles[id], oldRole != cfg.role {
+                resetIDs.insert(id)
+            }
         }
+        if wasBroadcastOnly != masterBroadcastOnly {
+            resetIDs.insert(localIdentity.id)
+        }
+
+        rebuildStageLayout(
+            broadcastToPeers: false,
+            resetAllPositions: resetAllStagePositions,
+            resettingPeerIDs: resetIDs
+        )
     }
 
-    private func replanAndSyncConfigs(wasBroadcastOnly: Bool) {
-        replanConfigsLocally(wasBroadcastOnly: wasBroadcastOnly)
-        pushCurrentConfigs(testClickServerTimeNs: nil)
+    private func replanAndSyncConfigs(
+        wasBroadcastOnly: Bool,
+        artworkRecipientPeerID: UUID? = nil,
+        resetAllStagePositions: Bool = false
+    ) {
+        replanConfigsLocally(
+            wasBroadcastOnly: wasBroadcastOnly,
+            resetAllStagePositions: resetAllStagePositions
+        )
+        pushCurrentConfigs(
+            testClickServerTimeNs: nil,
+            includeArtwork: false,
+            artworkRecipientPeerID: artworkRecipientPeerID
+        )
     }
 
     private func applyMasterLocalPlayerConfig() {
@@ -1790,9 +2277,18 @@ final class MeshCoordinator: ObservableObject {
     private func makeConfigMessage(
         for peerId: UUID,
         testClickServerTimeNs: UInt64?,
-        calibrationSweep: CalibrationSweepCommand? = nil
+        calibrationSweep: CalibrationSweepCommand? = nil,
+        includeArtwork: Bool = false,
+        locatePing: LocatePingCommand? = nil
     ) -> ConfigUpdateMessage {
         let cfg = speakerConfigs[peerId] ?? SpeakerConfig(crossoverHz: crossoverHz)
+        let activeNowPlaying = nowPlayingSyncEnabled ? masterNowPlaying : nil
+        let activeArtwork: Data? = (nowPlayingSyncEnabled && includeArtwork && activeNowPlaying != nil)
+            ? masterNowPlayingArtwork
+            : nil
+        let activeStageLayout: StageLayoutSnapshot? = stageLayoutSnapshot.nodes.isEmpty
+            ? nil
+            : stageLayoutSnapshot
         return ConfigUpdateMessage(
             speakerConfig: cfg,
             masterGainDb: masterGainDb,
@@ -1804,14 +2300,37 @@ final class MeshCoordinator: ObservableObject {
             volumeLockEnabled: volumeSyncLockEnabled,
             calibrationBypassActive: isCalibrationBypassActive,
             calibrationSweep: calibrationSweep,
-            audioCodec: audioCodecMode
+            audioCodec: audioCodecMode,
+            nowPlaying: activeNowPlaying,
+            nowPlayingArtworkJPEG: activeArtwork,
+            stageLayout: activeStageLayout,
+            locatePing: locatePing
         )
+    }
+
+    private func dispatchSingleConfig(_ msg: ConfigUpdateMessage, to peerId: UUID) {
+        server?.sendConfig(msg, to: peerId)
+        onMasterConfigDispatchForTesting?(peerId, msg)
+    }
+
+    private func dispatchBroadcastConfigs(_ updates: [UUID: ConfigUpdateMessage]) {
+        server?.broadcastConfigs(updates)
+        if let observer = onMasterConfigDispatchForTesting {
+            for peer in connectedPeers {
+                if let msg = updates[peer.id] {
+                    observer(peer.id, msg)
+                }
+            }
+        }
     }
 
     private func sendSinglePeerConfigImmediately(_ peerId: UUID) {
         pendingDirtyPeerIDs.remove(peerId)
-        guard let server else { return }
-        server.sendConfig(makeConfigMessage(for: peerId, testClickServerTimeNs: nil), to: peerId)
+        guard server != nil || onMasterConfigDispatchForTesting != nil else { return }
+        dispatchSingleConfig(
+            makeConfigMessage(for: peerId, testClickServerTimeNs: nil, includeArtwork: false),
+            to: peerId
+        )
     }
 
     /// Coalesces rapid continuous slider updates (`masterGainDb`, `crossoverHz`, per-speaker
@@ -1824,7 +2343,7 @@ final class MeshCoordinator: ObservableObject {
             pendingBroadcastAll = true
         }
 
-        guard server != nil, !connectedPeers.isEmpty else {
+        guard (server != nil || onMasterConfigDispatchForTesting != nil), !connectedPeers.isEmpty else {
             pendingBroadcastAll = false
             pendingDirtyPeerIDs.removeAll()
             return
@@ -1863,25 +2382,36 @@ final class MeshCoordinator: ObservableObject {
         pendingBroadcastAll = false
         pendingDirtyPeerIDs.removeAll()
 
-        guard let server, !connectedPeers.isEmpty else { return }
+        guard (server != nil || onMasterConfigDispatchForTesting != nil), !connectedPeers.isEmpty else { return }
 
         if shouldBroadcastAll {
             var updates: [UUID: ConfigUpdateMessage] = [:]
             updates.reserveCapacity(connectedPeers.count)
             for peer in connectedPeers {
-                updates[peer.id] = makeConfigMessage(for: peer.id, testClickServerTimeNs: nil)
+                updates[peer.id] = makeConfigMessage(
+                    for: peer.id,
+                    testClickServerTimeNs: nil,
+                    includeArtwork: false
+                )
             }
-            server.broadcastConfigs(updates)
+            dispatchBroadcastConfigs(updates)
         } else if !dirtyIDs.isEmpty {
             let connectedIDSet = Set(connectedPeers.map(\.id))
             for peerId in dirtyIDs where connectedIDSet.contains(peerId) {
-                server.sendConfig(makeConfigMessage(for: peerId, testClickServerTimeNs: nil), to: peerId)
+                dispatchSingleConfig(
+                    makeConfigMessage(for: peerId, testClickServerTimeNs: nil, includeArtwork: false),
+                    to: peerId
+                )
             }
         }
         lastNetworkConfigPushTimeNs = MonotonicClock.nowNs()
     }
 
-    private func pushCurrentConfigs(testClickServerTimeNs: UInt64?) {
+    private func pushCurrentConfigs(
+        testClickServerTimeNs: UInt64?,
+        includeArtwork: Bool = false,
+        artworkRecipientPeerID: UUID? = nil
+    ) {
         applyMasterLocalPlayerConfig()
 
         // Cancel any pending throttled slider push because we are broadcasting the complete,
@@ -1891,15 +2421,20 @@ final class MeshCoordinator: ObservableObject {
         pendingBroadcastAll = false
         pendingDirtyPeerIDs.removeAll()
 
-        guard let server else { return }
+        guard server != nil || onMasterConfigDispatchForTesting != nil else { return }
         var updates: [UUID: ConfigUpdateMessage] = [:]
         updates.reserveCapacity(connectedPeers.count)
 
         for peer in connectedPeers {
-            updates[peer.id] = makeConfigMessage(for: peer.id, testClickServerTimeNs: testClickServerTimeNs)
+            let shouldIncludeArtwork = includeArtwork || (artworkRecipientPeerID == peer.id)
+            updates[peer.id] = makeConfigMessage(
+                for: peer.id,
+                testClickServerTimeNs: testClickServerTimeNs,
+                includeArtwork: shouldIncludeArtwork
+            )
         }
 
-        server.broadcastConfigs(updates)
+        dispatchBroadcastConfigs(updates)
         lastNetworkConfigPushTimeNs = MonotonicClock.nowNs()
     }
 
@@ -2035,6 +2570,7 @@ final class MeshCoordinator: ObservableObject {
         }
 
         newClient.onWillReconnect = { [weak newPlayer, weak newAACDecoder] _, _ in
+            hotState.resetLocatePingDeduplication()
             codecTracker.noteReset()
             newAACDecoder?.reset()
             newPlayer?.resetBuffer()
@@ -2047,6 +2583,9 @@ final class MeshCoordinator: ObservableObject {
             }
             if let sweep = msg.calibrationSweep {
                 newPlayer?.scheduleCalibrationSweep(sweep)
+            }
+            if let locatePing = msg.locatePing, hotState.shouldTriggerLocatePing(locatePing) {
+                newPlayer?.scheduleLocateChime(atServerTimeNs: locatePing.serverTimeNs)
             }
 
             if msg.volumeLockEnabled == true {
@@ -2063,30 +2602,7 @@ final class MeshCoordinator: ObservableObject {
 
             Task { @MainActor [weak self] in
                 guard let self, self.clientConnectionGeneration == connGen else { return }
-                self.activeClientConfig = msg.speakerConfig
-                self.activeClientMasterMuted = msg.masterMuted
-                self.activeClientLatencyMs = msg.targetLatencyMs
-                if let codec = msg.audioCodec {
-                    self.activeClientCodec = codec
-                }
-                self.activeClientCalibrationBypass = msg.calibrationBypassActive ?? false
-                if let lockEnabled = msg.volumeLockEnabled {
-                    self.clientVolumeLocked = lockEnabled
-                    if lockEnabled {
-                        if let vol = msg.systemVolume {
-                            self.clientSyncedVolume = vol
-                        }
-                        if let muted = msg.systemMuted {
-                            self.clientSyncedMuted = muted
-                        }
-                    } else {
-                        self.clientSyncedVolume = nil
-                        self.clientSyncedMuted = false
-                        self.clientVolumeRevertNoticeTask?.cancel()
-                        self.clientVolumeRevertNoticeTask = nil
-                        self.clientVolumeRevertNotice = false
-                    }
-                }
+                self.handleClientConfigUpdate(msg, connectionGeneration: connGen)
             }
         }
 
@@ -2113,7 +2629,10 @@ final class MeshCoordinator: ObservableObject {
                 case .connected:
                     self.errorMessage = nil
                     self.sleepPreventer.begin(reason: "MeshAudio Client playback")
-                case .connecting, .reconnecting:
+                case .connecting:
+                    self.sleepPreventer.begin(reason: "MeshAudio Client playback")
+                case .reconnecting:
+                    self.lastHandledLocatePingID = nil
                     self.sleepPreventer.begin(reason: "MeshAudio Client playback")
                 case .disconnected:
                     self.clientVolumeController?.stop()
@@ -2124,6 +2643,7 @@ final class MeshCoordinator: ObservableObject {
                     self.clientVolumeRevertNoticeTask = nil
                     self.clientVolumeRevertNotice = false
                     self.activeClientCalibrationBypass = false
+                    self.resetClientV11State()
                     self.sleepPreventer.end()
                 }
             }
@@ -2160,6 +2680,91 @@ final class MeshCoordinator: ObservableObject {
         startClientTelemetryTimer(connectionGeneration: connGen)
 
         newClient.connect(to: target)
+    }
+
+    private func handleClientConfigUpdate(_ msg: ConfigUpdateMessage, connectionGeneration: UInt64) {
+        activeClientConfig = msg.speakerConfig
+        activeClientMasterMuted = msg.masterMuted
+        activeClientLatencyMs = msg.targetLatencyMs
+        if let codec = msg.audioCodec {
+            activeClientCodec = codec
+        }
+        activeClientCalibrationBypass = msg.calibrationBypassActive ?? false
+        if let lockEnabled = msg.volumeLockEnabled {
+            clientVolumeLocked = lockEnabled
+            if lockEnabled {
+                if let vol = msg.systemVolume {
+                    clientSyncedVolume = vol
+                }
+                if let muted = msg.systemMuted {
+                    clientSyncedMuted = muted
+                }
+            } else {
+                clientSyncedVolume = nil
+                clientSyncedMuted = false
+                clientVolumeRevertNoticeTask?.cancel()
+                clientVolumeRevertNoticeTask = nil
+                clientVolumeRevertNotice = false
+            }
+        }
+
+        // Now Playing track metadata (equality-guarded).
+        let previousNowPlaying = clientNowPlaying
+        if clientNowPlaying != msg.nowPlaying {
+            clientNowPlaying = msg.nowPlaying
+        }
+
+        // Artwork cache: persist across subsequent volume/DSP updates sharing the same artworkID.
+        if let nowPlaying = msg.nowPlaying {
+            if let jpeg = msg.nowPlayingArtworkJPEG, !jpeg.isEmpty {
+                if clientNowPlayingArtwork != jpeg {
+                    clientNowPlayingArtwork = jpeg
+                }
+                clientCachedArtworkID = nowPlaying.artworkID
+            } else if nowPlaying.artworkID != clientCachedArtworkID
+                || (nowPlaying.artworkID == nil && previousNowPlaying != nowPlaying) {
+                if clientNowPlayingArtwork != nil {
+                    clientNowPlayingArtwork = nil
+                }
+                clientCachedArtworkID = nowPlaying.artworkID
+            }
+        } else {
+            if clientNowPlayingArtwork != nil {
+                clientNowPlayingArtwork = nil
+            }
+            clientCachedArtworkID = nil
+        }
+
+        // 2D Sound Stage snapshot (update only when payload carries a stage snapshot).
+        if let layout = msg.stageLayout, clientStageLayout != layout {
+            clientStageLayout = layout
+        }
+
+        // Targeted locate ping flash (deduplicated by ping.id; suppressed during acoustic calibration).
+        if let locatePing = msg.locatePing, locatePing.id != lastHandledLocatePingID {
+            lastHandledLocatePingID = locatePing.id
+            if !activeClientCalibrationBypass {
+                triggerClientLocateFlash(connectionGeneration: connectionGeneration)
+            }
+        }
+    }
+
+    private func triggerClientLocateFlash(connectionGeneration: UInt64) {
+        clientLocateFlashTask?.cancel()
+        clientLocateFlashActive = true
+        clientLocateFlashToken &+= 1
+        let expectedToken = clientLocateFlashToken
+        clientLocateFlashTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_200_000_000)
+            guard let self,
+                  !Task.isCancelled,
+                  self.clientConnectionGeneration == connectionGeneration,
+                  self.clientLocateFlashToken == expectedToken else {
+                return
+            }
+            self.clientLocateFlashActive = false
+            self.clientLocateFlashTask = nil
+        }
     }
 
     private func showClientVolumeRevertNotice(connectionGeneration: UInt64) {
@@ -2210,6 +2815,7 @@ final class MeshCoordinator: ObservableObject {
         clientSyncedVolume = nil
         clientSyncedMuted = false
         activeClientCalibrationBypass = false
+        resetClientV11State()
 
         if let player = clientPlayer {
             player.stop()
@@ -2656,5 +3262,50 @@ final class MeshCoordinator: ObservableObject {
             }
         }
         return "Ошибка захвата звука: \(error.localizedDescription)"
+    }
+
+    // MARK: Internal Testing Seams
+
+    internal func configureMasterForTesting(
+        masterIdentity: PeerIdentity? = nil,
+        peers: [PeerIdentity] = [],
+        isRunning: Bool = true
+    ) {
+        stopAll()
+        if let masterIdentity {
+            localIdentity = masterIdentity
+        }
+        localIdentity.isMaster = true
+        mode = .master
+        isMasterRunning = isRunning
+        connectedPeers = peers
+        previousBroadcastOnly = masterBroadcastOnly
+        syncCaptureFilterShadow()
+        replanConfigsLocally(wasBroadcastOnly: previousBroadcastOnly)
+    }
+
+    internal func simulatePeerConnectedForTesting(_ peer: PeerIdentity) {
+        handlePeerConnected(ConnectedPeer(peer: peer, telemetry: nil))
+    }
+
+    internal func simulatePeerDisconnectedForTesting(_ peer: PeerIdentity) {
+        handlePeerDisconnected(peer)
+    }
+
+    internal func applyNowPlayingUpdateForTesting(_ update: NowPlayingUpdate) {
+        applyNowPlayingUpdate(update)
+    }
+
+    internal func applyClientConfigUpdateForTesting(_ msg: ConfigUpdateMessage) {
+        handleClientConfigUpdate(msg, connectionGeneration: clientConnectionGeneration)
+    }
+
+    internal func setCalibrationAppliedDelaysForTesting(_ delays: [UUID: Double]) {
+        calibrationAppliedDelays = delays
+        rebuildStageLayout(broadcastToPeers: isMasterRunning)
+    }
+
+    internal func allowedCapturePIDsForTesting() -> Set<pid_t>? {
+        captureFilterShadow.allowedPIDs()
     }
 }

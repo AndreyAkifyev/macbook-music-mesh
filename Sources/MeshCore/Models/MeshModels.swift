@@ -635,12 +635,240 @@ public struct CalibrationSweepCommand: Codable, Equatable, Sendable {
     }
 }
 
+// MARK: - NowPlayingInfo
+
+/// Track metadata and album-art accent palette broadcast from Master to client speakers.
+public struct NowPlayingInfo: Codable, Equatable, Sendable {
+    public var title: String
+    public var artist: String?
+    public var album: String?
+    public var sourceApp: String
+    public var isPlaying: Bool
+    /// Stable hash/key identifying the album artwork payload for client-side caching.
+    public var artworkID: String?
+
+    /// Primary accent color as 3 RGB bytes (`[R, G, B]`), or `nil` when unavailable.
+    public var accentPrimaryRGB: [UInt8]? {
+        didSet { accentPrimaryRGB = Self.sanitizeRGB(accentPrimaryRGB) }
+    }
+
+    /// Secondary accent color as 3 RGB bytes (`[R, G, B]`), or `nil` when unavailable.
+    public var accentSecondaryRGB: [UInt8]? {
+        didSet { accentSecondaryRGB = Self.sanitizeRGB(accentSecondaryRGB) }
+    }
+
+    public init(
+        title: String,
+        artist: String? = nil,
+        album: String? = nil,
+        sourceApp: String,
+        isPlaying: Bool = true,
+        artworkID: String? = nil,
+        accentPrimaryRGB: [UInt8]? = nil,
+        accentSecondaryRGB: [UInt8]? = nil
+    ) {
+        self.title = title
+        self.artist = artist
+        self.album = album
+        self.sourceApp = sourceApp
+        self.isPlaying = isPlaying
+        self.artworkID = artworkID
+        self.accentPrimaryRGB = Self.sanitizeRGB(accentPrimaryRGB)
+        self.accentSecondaryRGB = Self.sanitizeRGB(accentSecondaryRGB)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.title = try container.decode(String.self, forKey: .title)
+        self.artist = try container.decodeIfPresent(String.self, forKey: .artist)
+        self.album = try container.decodeIfPresent(String.self, forKey: .album)
+        self.sourceApp = try container.decode(String.self, forKey: .sourceApp)
+        self.isPlaying = try container.decode(Bool.self, forKey: .isPlaying)
+        self.artworkID = try container.decodeIfPresent(String.self, forKey: .artworkID)
+        let rawPrimary = try container.decodeIfPresent([UInt8].self, forKey: .accentPrimaryRGB)
+        let rawSecondary = try container.decodeIfPresent([UInt8].self, forKey: .accentSecondaryRGB)
+        self.accentPrimaryRGB = Self.sanitizeRGB(rawPrimary)
+        self.accentSecondaryRGB = Self.sanitizeRGB(rawSecondary)
+    }
+
+    public static func sanitizeRGB(_ value: [UInt8]?) -> [UInt8]? {
+        guard let value, value.count == 3 else { return nil }
+        return value
+    }
+}
+
+// MARK: - StageNodeSnapshot
+
+/// Spatial and acoustic snapshot of a single speaker node on the 2D Sound Stage.
+public struct StageNodeSnapshot: Codable, Equatable, Sendable, Identifiable {
+    public static let minCalibratedDelayMs: Double = -200.0
+    public static let maxCalibratedDelayMs: Double = 200.0
+
+    public let id: UUID
+    public var name: String
+    public var deviceClass: DeviceClass
+    public var role: SpeakerRole
+    public var isMaster: Bool
+
+    /// Normalized horizontal stage coordinate in `0.0...1.0` (0 = left, 1 = right).
+    public var x: Double {
+        didSet { x = Self.clampCoordinate(x) }
+    }
+
+    /// Normalized vertical stage coordinate in `0.0...1.0` (0 = front/top, 1 = back/bottom).
+    public var y: Double {
+        didSet { y = Self.clampCoordinate(y) }
+    }
+
+    public var isMuted: Bool
+    public var isBroadcastOnly: Bool
+
+    /// Measured acoustic calibration delay offset in milliseconds (`-200...200`), or `nil` if uncalibrated.
+    public var calibratedDelayMs: Double? {
+        didSet { calibratedDelayMs = Self.sanitizeCalibratedDelayMs(calibratedDelayMs) }
+    }
+
+    public init(
+        id: UUID,
+        name: String,
+        deviceClass: DeviceClass,
+        role: SpeakerRole,
+        isMaster: Bool,
+        x: Double,
+        y: Double,
+        isMuted: Bool = false,
+        isBroadcastOnly: Bool = false,
+        calibratedDelayMs: Double? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.deviceClass = deviceClass
+        self.role = role
+        self.isMaster = isMaster
+        self.x = Self.clampCoordinate(x)
+        self.y = Self.clampCoordinate(y)
+        self.isMuted = isMuted
+        self.isBroadcastOnly = isBroadcastOnly
+        self.calibratedDelayMs = Self.sanitizeCalibratedDelayMs(calibratedDelayMs)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(UUID.self, forKey: .id)
+        self.name = try container.decode(String.self, forKey: .name)
+        self.deviceClass = try container.decode(DeviceClass.self, forKey: .deviceClass)
+        self.role = try container.decode(SpeakerRole.self, forKey: .role)
+        self.isMaster = try container.decode(Bool.self, forKey: .isMaster)
+        let rawX = try container.decode(Double.self, forKey: .x)
+        let rawY = try container.decode(Double.self, forKey: .y)
+        self.x = Self.clampCoordinate(rawX)
+        self.y = Self.clampCoordinate(rawY)
+        self.isMuted = try container.decodeIfPresent(Bool.self, forKey: .isMuted) ?? false
+        self.isBroadcastOnly = try container.decodeIfPresent(Bool.self, forKey: .isBroadcastOnly) ?? false
+        let rawDelay = try container.decodeIfPresent(Double.self, forKey: .calibratedDelayMs)
+        self.calibratedDelayMs = Self.sanitizeCalibratedDelayMs(rawDelay)
+    }
+
+    public static func clampCoordinate(_ value: Double) -> Double {
+        guard value.isFinite else { return 0.5 }
+        return min(max(value, 0.0), 1.0)
+    }
+
+    public static func sanitizeCalibratedDelayMs(_ value: Double?) -> Double? {
+        guard let value, value.isFinite else { return nil }
+        return min(max(value, minCalibratedDelayMs), maxCalibratedDelayMs)
+    }
+}
+
+// MARK: - StageLayoutSnapshot
+
+/// Ordered 2D Sound Stage layout snapshot synchronized from Master to all client speakers.
+public struct StageLayoutSnapshot: Codable, Equatable, Sendable {
+    /// Upper bound on serialized stage nodes to guard UI layout and wire framing against oversized payloads.
+    public static let maxNodeCount: Int = 64
+
+    public var nodes: [StageNodeSnapshot] {
+        didSet { nodes = Self.sanitizeNodes(nodes) }
+    }
+    public var calibrated: Bool
+
+    public init(
+        nodes: [StageNodeSnapshot] = [],
+        calibrated: Bool = false
+    ) {
+        self.nodes = Self.sanitizeNodes(nodes)
+        self.calibrated = calibrated
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let rawNodes = try container.decodeIfPresent([StageNodeSnapshot].self, forKey: .nodes) ?? []
+        self.nodes = Self.sanitizeNodes(rawNodes)
+        self.calibrated = try container.decodeIfPresent(Bool.self, forKey: .calibrated) ?? false
+    }
+
+    public static func sanitizeNodes(_ value: [StageNodeSnapshot]) -> [StageNodeSnapshot] {
+        value.count > maxNodeCount ? Array(value.prefix(maxNodeCount)) : value
+    }
+}
+
+// MARK: - LocatePingCommand
+
+/// Synchronized speaker-locate chime command triggered from Master's 2D Sound Stage.
+public struct LocatePingCommand: Codable, Equatable, Sendable {
+    public let id: UUID
+    public let serverTimeNs: UInt64
+
+    public init(
+        id: UUID = UUID(),
+        serverTimeNs: UInt64
+    ) {
+        self.id = id
+        self.serverTimeNs = serverTimeNs
+    }
+}
+
+// MARK: - AudioLevelSnapshot
+
+/// Real-time smoothed stereo output level and low-frequency energy snapshot (`0.0...1.0`).
+public struct AudioLevelSnapshot: Equatable, Sendable {
+    public let rmsLeft: Float
+    public let rmsRight: Float
+    public let bassEnergy: Float
+    public let peak: Float
+
+    public static let silent = AudioLevelSnapshot(rmsLeft: 0, rmsRight: 0, bassEnergy: 0, peak: 0)
+
+    public init(
+        rmsLeft: Float,
+        rmsRight: Float,
+        bassEnergy: Float,
+        peak: Float
+    ) {
+        self.rmsLeft = Self.clampUnit(rmsLeft)
+        self.rmsRight = Self.clampUnit(rmsRight)
+        self.bassEnergy = Self.clampUnit(bassEnergy)
+        self.peak = Self.clampUnit(peak)
+    }
+
+    @inline(__always)
+    private static func clampUnit(_ value: Float) -> Float {
+        guard value.isFinite else { return 0.0 }
+        return min(max(value, 0.0), 1.0)
+    }
+}
+
 // MARK: - ConfigUpdateMessage
 
 /// Speaker DSP & master volume update pushed from master to a client speaker.
 public struct ConfigUpdateMessage: Codable, Equatable, Sendable {
+    /// Upper bound on raw JPEG album artwork size (512 KiB; ~683 KiB base64, safely under 1 MiB TCP frame cap).
+    public static let maxArtworkJPEGBytes: Int = 512 * 1024
+
     public var speakerConfig: SpeakerConfig
-    public var masterGainDb: Double
+    public var masterGainDb: Double {
+        didSet { masterGainDb = SpeakerConfig.clampGain(masterGainDb) }
+    }
     public var masterMuted: Bool
     public var targetLatencyMs: Int
     /// Optional server monotonic timestamp (ns) at which the client should play a calibration click.
@@ -657,6 +885,14 @@ public struct ConfigUpdateMessage: Codable, Equatable, Sendable {
     public let calibrationSweep: CalibrationSweepCommand?
     /// Optional audio transport codec selection propagated from Master (backward-compatible).
     public let audioCodec: AudioCodecMode?
+    /// Optional currently playing track metadata propagated from Master (v1.1.0, backward-compatible).
+    public let nowPlaying: NowPlayingInfo?
+    /// Optional JPEG-encoded album artwork accompanying `nowPlaying` (v1.1.0, backward-compatible).
+    public let nowPlayingArtworkJPEG: Data?
+    /// Optional 2D Sound Stage spatial layout snapshot propagated from Master (v1.1.0, backward-compatible).
+    public let stageLayout: StageLayoutSnapshot?
+    /// Optional speaker-locate chime ping command targeted at this speaker (v1.1.0, backward-compatible).
+    public let locatePing: LocatePingCommand?
 
     public init(
         speakerConfig: SpeakerConfig,
@@ -669,10 +905,14 @@ public struct ConfigUpdateMessage: Codable, Equatable, Sendable {
         volumeLockEnabled: Bool? = nil,
         calibrationBypassActive: Bool? = nil,
         calibrationSweep: CalibrationSweepCommand? = nil,
-        audioCodec: AudioCodecMode? = nil
+        audioCodec: AudioCodecMode? = nil,
+        nowPlaying: NowPlayingInfo? = nil,
+        nowPlayingArtworkJPEG: Data? = nil,
+        stageLayout: StageLayoutSnapshot? = nil,
+        locatePing: LocatePingCommand? = nil
     ) {
         self.speakerConfig = speakerConfig
-        self.masterGainDb = masterGainDb
+        self.masterGainDb = SpeakerConfig.clampGain(masterGainDb)
         self.masterMuted = masterMuted
         self.targetLatencyMs = targetLatencyMs
         self.testClickServerTimeNs = testClickServerTimeNs
@@ -682,12 +922,17 @@ public struct ConfigUpdateMessage: Codable, Equatable, Sendable {
         self.calibrationBypassActive = calibrationBypassActive
         self.calibrationSweep = calibrationSweep
         self.audioCodec = audioCodec
+        self.nowPlaying = nowPlaying
+        self.nowPlayingArtworkJPEG = Self.sanitizeArtworkJPEG(nowPlayingArtworkJPEG)
+        self.stageLayout = stageLayout
+        self.locatePing = locatePing
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.speakerConfig = try container.decode(SpeakerConfig.self, forKey: .speakerConfig)
-        self.masterGainDb = try container.decode(Double.self, forKey: .masterGainDb)
+        let rawMasterGain = try container.decode(Double.self, forKey: .masterGainDb)
+        self.masterGainDb = SpeakerConfig.clampGain(rawMasterGain)
         self.masterMuted = try container.decode(Bool.self, forKey: .masterMuted)
         self.targetLatencyMs = try container.decode(Int.self, forKey: .targetLatencyMs)
         self.testClickServerTimeNs = try container.decodeIfPresent(UInt64.self, forKey: .testClickServerTimeNs)
@@ -698,11 +943,21 @@ public struct ConfigUpdateMessage: Codable, Equatable, Sendable {
         self.calibrationBypassActive = try container.decodeIfPresent(Bool.self, forKey: .calibrationBypassActive)
         self.calibrationSweep = try container.decodeIfPresent(CalibrationSweepCommand.self, forKey: .calibrationSweep)
         self.audioCodec = try container.decodeIfPresent(AudioCodecMode.self, forKey: .audioCodec)
+        self.nowPlaying = try container.decodeIfPresent(NowPlayingInfo.self, forKey: .nowPlaying)
+        let rawArtwork = try container.decodeIfPresent(Data.self, forKey: .nowPlayingArtworkJPEG)
+        self.nowPlayingArtworkJPEG = Self.sanitizeArtworkJPEG(rawArtwork)
+        self.stageLayout = try container.decodeIfPresent(StageLayoutSnapshot.self, forKey: .stageLayout)
+        self.locatePing = try container.decodeIfPresent(LocatePingCommand.self, forKey: .locatePing)
     }
 
     private static func sanitizeSystemVolume(_ value: Float?) -> Float? {
         guard let value, value.isFinite else { return nil }
         return min(max(value, 0.0), 1.0)
+    }
+
+    public static func sanitizeArtworkJPEG(_ value: Data?) -> Data? {
+        guard let value, !value.isEmpty, value.count <= maxArtworkJPEGBytes else { return nil }
+        return value
     }
 }
 

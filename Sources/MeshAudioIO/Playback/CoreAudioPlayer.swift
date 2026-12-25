@@ -276,6 +276,7 @@ public final class CoreAudioPlayer: @unchecked Sendable {
             AudioComponentInstanceDispose(unit)
             MeshLogger.shared.info(category: .audio, "CoreAudioPlayer stopped")
         }
+        dsp.reset()
     }
 
     /// Enqueues a received/captured 48 kHz Int16 stereo `AudioChunkPacket` for synchronized playback.
@@ -314,9 +315,19 @@ public final class CoreAudioPlayer: @unchecked Sendable {
         dsp.scheduleTestClick(atServerTimeNs: serverTimeNs)
     }
 
+    /// Schedules a synchronous two-tone harmonic locate chime at the specified server timestamp (ns).
+    public func scheduleLocateChime(atServerTimeNs serverTimeNs: UInt64) {
+        dsp.scheduleLocateChime(atServerTimeNs: serverTimeNs)
+    }
+
     /// Schedules a synchronous logarithmic acoustic calibration sweep at the specified server timestamp.
     public func scheduleCalibrationSweep(_ command: CalibrationSweepCommand) {
         dsp.scheduleCalibrationSweep(command)
+    }
+
+    /// Returns the latest real-time-safe stereo RMS, bass energy, and peak output levels.
+    public func audioLevels() -> AudioLevelSnapshot {
+        dsp.currentAudioLevels()
     }
 
     /// Clears all buffered audio and resets DSP filter states (e.g. on reconnect or latency change).

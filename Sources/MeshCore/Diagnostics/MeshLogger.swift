@@ -46,6 +46,7 @@ public enum LogCategory: String, Codable, CaseIterable, Sendable, Equatable {
     case volume
     case ui
     case perf
+    case system
 }
 
 // MARK: - LogEntry

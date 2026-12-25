@@ -37,6 +37,8 @@ curl -fsSL https://raw.githubusercontent.com/AndreyAkifyev/macbook-music-mesh/ma
 | **Лёгкий поток для слабого Wi-Fi** | По умолчанию — нативный аппаратный **AAC-LC 256 кбит/с** (`AudioToolbox`) с пакетированием **42.7 мс** (~23 пакета/с, **в 6× меньше трафика**, чем PCM) и точной компенсацией priming delay (`< 1 мс`). Также доступен **PCM Lossless** (`40 мс` / `20 мс`). |
 | **Авто-адаптация Wi-Fi** | Режимы **Видео (100 мс)**, **Музыка (350 мс)** и **Слабый Wi-Fi (500 мс)**. При просадках сети (повторные дропы/обрывы или высокий джиттер) буфер в режиме «Музыка» сам поднимается до `500 мс`. |
 | **Акустика 2.1 и кроссовер** | Авто-раскладка ролей по моделям Mac + фазокогерентный кроссовер **Linkwitz-Riley 4-го порядка (24 дБ/окт, 80–220 Гц)** и мягкий лимитер (`-1 dBFS`). MacBook Air больше не захлёбывается басом. |
+| **Интерактивная 2D-сцена** | Наглядная схема комнаты на Мастере: перетаскивание MacBook по зонам `L / Center / R`, дуги качества связи и дистанции после калибровки, точечный сонарный пинг поиска колонки (звук + вспышка экрана «Это я!»). |
+| **Now Playing и экран колонки** | Автоопределение трека (Spotify, Яндекс Музыка в браузерах, YouTube Music, Apple Music) с передачей сжатой обложки `128×128 JPEG`, ambient-подсветкой, режимом **«Вечеринка»**, мини-картой комнаты («Вы здесь») и 18 fps Canvas-визуализатором (`0 fps` при скрытии окна). |
 | **Микрофонная автокалибровка** | За 5–8 секунд измеряет реальную задержку каждой колонки логарифмическим свипом `400–4000 Гц` + **Band-Limited GCC-PHAT** (устойчиво к кондиционеру, шуму, голосам и эху стен) и сводит все Mac с точностью `0.1 мс`. |
 | **Замок громкости (`F11/F12`)** | Клавиши громкости и Mute на Мастере синхронно управляют **всеми** Air, блокируя случайные нажатия на слейвах и восстанавливая их исходную громкость при выходе. В режиме Broadcast-only клавиши Мастера автоматически освобождаются для работы. |
 | **Поиск по Wi-Fi и AWDL** | Bonjour (`_meshaudio._tcp`) с `includePeerToPeer = true` (работает по локальной сети и через Apple Wi-Fi Direct), ручной ввод `IP:порт` и автопереподключение с мягким 50 мс fade-in. |
@@ -112,17 +114,17 @@ flowchart LR
 # Отладочная сборка (0 предупреждений)
 swift build -Xswiftc -warnings-as-errors
 
-# Запуск всех 171 unit-, integration- и E2E-тестов
+# Запуск всех 244 unit-, integration- и E2E-тестов
 swift test -Xswiftc -warnings-as-errors -Xswiftc -F -Xswiftc /Library/Developer/CommandLineTools/Library/Developer/Frameworks
 
 # Сборка dist/MeshAudio.app (release, arm64 + иконка + ad-hoc подпись)
 ./scripts/build-app.sh
 
 # Сборка релизного архива dist/MeshAudio-arm64.zip + SHA256
-./scripts/release.sh 1.0.0
+./scripts/release.sh 1.1.0
 
 # Автоматическая публикация тега и GitHub Release (требует `gh auth login`)
-./scripts/release.sh 1.0.0 --publish
+./scripts/release.sh 1.1.0 --publish
 ```
 
 ---
@@ -132,12 +134,12 @@ swift test -Xswiftc -warnings-as-errors -Xswiftc -F -Xswiftc /Library/Developer/
 ```text
 Sources/
 ├── MeshCore/       # Модели, протокол TCP/UDP, часы, ClockSynchronizer, JitterRingBuffer,
-│                   # Linkwitz-Riley DSP, AcousticCalibrator (GCC-PHAT), AutoLayoutPlanner, MeshLogger
+│                   # Linkwitz-Riley DSP, AcousticCalibrator (GCC-PHAT), AutoLayoutPlanner, StageLayoutEngine, MeshLogger
 ├── MeshNet/        # MeshServer, MeshClient, Bonjour + AWDL MeshBrowser, NetworkPathInfo
-├── MeshAudioIO/    # ProcessTapCapture, PCMChunker, AACAudioCodec, PCMBatcher,
+├── MeshAudioIO/    # ProcessTapCapture, PCMChunker, AACAudioCodec, PCMBatcher, NowPlayingDetector, ArtworkProcessor,
 │                   # CoreAudioPlayer, MicrophoneRecorder, SystemVolumeController, SleepPreventer
-└── MeshAudioApp/   # SwiftUI-интерфейс (Master/Client/Diagnostics/MenuBarExtra), MeshCoordinator, TelemetryStore
-Tests/              # 171 тест (MeshCoreTests, MeshAudioIOTests, MeshNetTests + 2.1 PCM/AAC E2E)
+└── MeshAudioApp/   # SwiftUI-интерфейс (Master/Client/SpatialStage/Diagnostics/MenuBarExtra), MeshCoordinator, TelemetryStore
+Tests/              # 244 теста (MeshCoreTests, MeshAudioIOTests, MeshNetTests, MeshAudioAppTests + 2.1 PCM/AAC E2E)
 scripts/            # build-app.sh, generate-icon.swift, release.sh, install-client.sh
 ```
 

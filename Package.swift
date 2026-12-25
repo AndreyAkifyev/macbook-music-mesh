@@ -85,6 +85,12 @@ let package = Package(
             dependencies: ["MeshAudioIO", "MeshCore"],
             swiftSettings: testSwiftSettings,
             linkerSettings: testLinkerSettings
+        ),
+        .testTarget(
+            name: "MeshAudioAppTests",
+            dependencies: ["MeshAudioApp", "MeshAudioIO", "MeshCore", "MeshNet"],
+            swiftSettings: testSwiftSettings,
+            linkerSettings: testLinkerSettings
         )
     ],
     swiftLanguageModes: [.v5]

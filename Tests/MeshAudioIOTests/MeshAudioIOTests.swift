@@ -1202,6 +1202,67 @@ struct CoreAudioPlayerTests {
             )
         }
     }
+
+    @Test("scheduleLocateChime renders chime and audioLevels reflects real-time output levels")
+    func locateChimeAndAudioLevelsThroughRenderPipeline() {
+        let player = CoreAudioPlayer(clockSynchronizer: nil)
+        #expect(player.audioLevels() == .silent)
+
+        let sr = player.currentSampleRate
+        let latencyNs = player.currentOutputLatencyNs
+
+        player.updateConfig(
+            SpeakerConfig(role: .sub, muted: true),
+            masterGainDb: 0.0,
+            masterMuted: true,
+            localMuted: false
+        )
+
+        let baseHostNs: UInt64 = 120_000_000_000
+        let baseServerNs = baseHostNs + latencyNs
+        player.scheduleLocateChime(atServerTimeNs: baseServerNs + 5_000_000)
+
+        let frames = Int((0.100 * sr).rounded())
+        var outL = [Float](repeating: 0.0, count: frames)
+        var outR = [Float](repeating: 0.0, count: frames)
+        outL.withUnsafeMutableBufferPointer { lBuf in
+            outR.withUnsafeMutableBufferPointer { rBuf in
+                player.renderFrames(
+                    intoLeft: lBuf.baseAddress!,
+                    intoRight: rBuf.baseAddress!,
+                    frameCount: frames,
+                    baseHostTimeNs: baseHostNs
+                )
+            }
+        }
+
+        let peak = outL.map { abs($0) }.max() ?? 0.0
+        #expect(peak > 0.25 && peak <= 0.35)
+        let levels = player.audioLevels()
+        #expect(levels.rmsLeft > 0.05)
+        #expect(levels.rmsRight > 0.05)
+        #expect(levels.peak > 0.10)
+
+        player.resetBuffer()
+        #expect(player.audioLevels() == .silent)
+
+        // stop() also resets audioLevels() to .silent and cancels any pending chime
+        player.scheduleLocateChime(atServerTimeNs: baseServerNs + 5_000_000)
+        outL.withUnsafeMutableBufferPointer { lBuf in
+            outR.withUnsafeMutableBufferPointer { rBuf in
+                player.renderFrames(
+                    intoLeft: lBuf.baseAddress!,
+                    intoRight: rBuf.baseAddress!,
+                    frameCount: frames,
+                    baseHostTimeNs: baseHostNs
+                )
+            }
+        }
+        #expect(player.audioLevels().rmsLeft > 0.05)
+        player.scheduleLocateChime(atServerTimeNs: baseServerNs + 200_000_000)
+        player.stop()
+        #expect(player.audioLevels() == .silent)
+    }
 }
 
 // MARK: - HostCoreAudioVolumeBackendReadOnlyTests

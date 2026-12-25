@@ -178,6 +178,9 @@ public final class CrossoverDSP: @unchecked Sendable {
         var scheduledClickServerTimeNs: UInt64 = 0
         var hasScheduledClick: Bool = false
         var clickToken: UInt64 = 0
+        var scheduledChimeServerTimeNs: UInt64 = 0
+        var hasScheduledChime: Bool = false
+        var chimeToken: UInt64 = 0
         var sweepSlot: Int = 0
         var rtInUseSlot: Int = 0
         var sweepLength: Int = 0
@@ -194,6 +197,17 @@ public final class CrossoverDSP: @unchecked Sendable {
     private static let clickDurationSeconds: Double = 0.010
     private static let clickFrequencyHz: Double = 1000.0
     private static let clickAmplitude: Double = 0.6
+    // Locate chime parameters: two-tone ascending C5 (85 ms) -> G5 (115 ms) harmonic chime
+    private static let chimeTone1FrequencyHz: Double = 523.25
+    private static let chimeTone1DurationSeconds: Double = 0.085
+    private static let chimeTone2FrequencyHz: Double = 783.99
+    private static let chimeTone2DurationSeconds: Double = 0.115
+    private static let chimeAmplitude: Double = 0.28
+    private static let chimeSecondHarmonicGain: Double = 0.15
+    // RT-safe output level metering parameters (1-pole bass LPF @ 160 Hz, fast attack / smooth release)
+    private static let meterBassCutoffHz: Double = 160.0
+    private static let meterAttackCoeff: Double = 0.55
+    private static let meterReleaseCoeff: Double = 0.22
     // Smooth gain ramp time constant (~10 ms)
     private static let gainRampSeconds: Double = 0.010
     // Smooth crossover frequency slew duration (~20 ms) and coefficient update stride
@@ -206,6 +220,11 @@ public final class CrossoverDSP: @unchecked Sendable {
     // Shared control-to-audio POD state protected by a lightweight unfair lock
     private let lock: os_unfair_lock_t
     private var pending: PendingState
+
+    // Dedicated audio-to-UI metering lock (RT thread only uses os_unfair_lock_trylock, never blocks)
+    private let meterLock: os_unfair_lock_t
+    private var publishedLevels: AudioLevelSnapshot = .silent
+    private var publishedResetToken: UInt64 = 0
 
     // Control-thread-only lock serializing sweep pre-generation & ID deduplication (never taken on RT thread)
     private let sweepWriteLock: os_unfair_lock_t
@@ -220,6 +239,7 @@ public final class CrossoverDSP: @unchecked Sendable {
     private var appliedVersion: UInt64 = 0
     private var appliedResetToken: UInt64 = 0
     private var appliedClickToken: UInt64 = 0
+    private var appliedChimeToken: UInt64 = 0
     private var appliedSweepToken: UInt64 = 0
     private var hasProcessedFirstBuffer: Bool = false
 
@@ -250,6 +270,18 @@ public final class CrossoverDSP: @unchecked Sendable {
     private var hasPendingClick: Bool = false
     private var pendingClickServerTimeNs: UInt64 = 0
 
+    // Active locate chime state on audio thread
+    private var hasPendingChime: Bool = false
+    private var pendingChimeServerTimeNs: UInt64 = 0
+
+    // Audio-thread-exclusive output level metering state
+    private var meterBassAlpha: Double = 0.0
+    private var meterBassLPState: Double = 0.0
+    private var meterRmsL: Double = 0.0
+    private var meterRmsR: Double = 0.0
+    private var meterBass: Double = 0.0
+    private var meterPeak: Double = 0.0
+
     // Active calibration sweep state on audio thread
     private var hasPendingSweep: Bool = false
     private var activeSweepSlot: Int = 0
@@ -262,6 +294,8 @@ public final class CrossoverDSP: @unchecked Sendable {
         let validSR = (sampleRate.isFinite && sampleRate > 0.0) ? sampleRate : AudioConstants.sampleRate
         self.lock = UnsafeMutablePointer<os_unfair_lock>.allocate(capacity: 1)
         self.lock.initialize(to: os_unfair_lock())
+        self.meterLock = UnsafeMutablePointer<os_unfair_lock>.allocate(capacity: 1)
+        self.meterLock.initialize(to: os_unfair_lock())
         self.sweepWriteLock = UnsafeMutablePointer<os_unfair_lock>.allocate(capacity: 1)
         self.sweepWriteLock.initialize(to: os_unfair_lock())
         self.sweepBuffer0 = UnsafeMutablePointer<Float>.allocate(capacity: Self.maxSweepSamples)
@@ -276,6 +310,7 @@ public final class CrossoverDSP: @unchecked Sendable {
         self.pending = initial
         self.activeSampleRate = validSR
         self.activeSweepSampleRate = validSR
+        self.meterBassAlpha = Self.computeBassMeterAlpha(sampleRate: validSR)
         recomputeFilterCoefficients(cutoffHz: activeCrossoverHz, sampleRate: validSR)
     }
 
@@ -288,6 +323,8 @@ public final class CrossoverDSP: @unchecked Sendable {
         sweepBuffer2.deallocate()
         sweepWriteLock.deinitialize(count: 1)
         sweepWriteLock.deallocate()
+        meterLock.deinitialize(count: 1)
+        meterLock.deallocate()
         lock.deinitialize(count: 1)
         lock.deallocate()
     }
@@ -332,6 +369,31 @@ public final class CrossoverDSP: @unchecked Sendable {
         pending.hasScheduledClick = true
         pending.clickToken &+= 1
         os_unfair_lock_unlock(lock)
+    }
+
+    /// Schedules a synchronous two-tone ascending harmonic locate chime (C5 -> G5, 200 ms total)
+    /// at the specified server monotonic timestamp (ns).
+    ///
+    /// Synthesized analytically on the audio thread with zero allocations. Respects local mute
+    /// (`localMuted`) and suppresses itself during `calibrationBypassActive`, while playing even
+    /// if the speaker is software-muted by Master (`speakerMuted` / `masterMuted`) so users can
+    /// locate any speaker on the Sound Stage.
+    public func scheduleLocateChime(atServerTimeNs serverTimeNs: UInt64) {
+        os_unfair_lock_lock(lock)
+        pending.scheduledChimeServerTimeNs = serverTimeNs
+        pending.hasScheduledChime = true
+        pending.chimeToken &+= 1
+        os_unfair_lock_unlock(lock)
+    }
+
+    /// Returns the latest smoothed stereo RMS, bass energy (~160 Hz LPF), and peak output levels.
+    ///
+    /// Safe to call from any UI or telemetry thread without ever blocking the audio render thread.
+    public func currentAudioLevels() -> AudioLevelSnapshot {
+        os_unfair_lock_lock(meterLock)
+        let snapshot = publishedLevels
+        os_unfair_lock_unlock(meterLock)
+        return snapshot
     }
 
     /// Schedules a synchronous logarithmic calibration sweep (safe to call from any non-RT thread).
@@ -398,7 +460,7 @@ public final class CrossoverDSP: @unchecked Sendable {
         os_unfair_lock_unlock(lock)
     }
 
-    /// Requests clearing all filter states and any pending calibration click/sweep on the next callback.
+    /// Requests clearing all filter states, meter accumulators, and any pending click/chime/sweep.
     public func reset() {
         os_unfair_lock_lock(sweepWriteLock)
         recentSweepIds.removeAll(keepingCapacity: true)
@@ -406,9 +468,18 @@ public final class CrossoverDSP: @unchecked Sendable {
 
         os_unfair_lock_lock(lock)
         pending.hasScheduledClick = false
+        pending.hasScheduledChime = false
         pending.hasScheduledSweep = false
         pending.resetToken &+= 1
+        let resetToken = pending.resetToken
         os_unfair_lock_unlock(lock)
+
+        os_unfair_lock_lock(meterLock)
+        publishedLevels = .silent
+        if Int64(bitPattern: resetToken &- publishedResetToken) > 0 {
+            publishedResetToken = resetToken
+        }
+        os_unfair_lock_unlock(meterLock)
     }
 
     /// Processes stereo audio buffers in place on the real-time audio render thread.
@@ -453,6 +524,28 @@ public final class CrossoverDSP: @unchecked Sendable {
             }
         }
 
+        // Precompute locate chime overlap for this buffer (zero allocations)
+        let chimeTone1Samples = max(1, Int((activeSampleRate * Self.chimeTone1DurationSeconds).rounded()))
+        let chimeTone2Samples = max(1, Int((activeSampleRate * Self.chimeTone2DurationSeconds).rounded()))
+        let chimeTotalSamples = chimeTone1Samples + chimeTone2Samples
+        var chimeStartOffset: Int = 0
+        var chimeActiveInThisBuffer = false
+
+        if hasPendingChime {
+            let deltaNs = MonotonicClock.signedDiff(pendingChimeServerTimeNs, bufferStartServerTimeNs)
+            let startOffsetDouble = (Double(deltaNs) * activeSampleRate) / 1_000_000_000.0
+            if startOffsetDouble <= Double(-chimeTotalSamples) {
+                hasPendingChime = false
+            } else if startOffsetDouble < Double(frameCount) {
+                chimeStartOffset = Int(startOffsetDouble.rounded())
+                if chimeStartOffset + chimeTotalSamples <= 0 {
+                    hasPendingChime = false
+                } else if chimeStartOffset < frameCount {
+                    chimeActiveInThisBuffer = true
+                }
+            }
+        }
+
         // Precompute calibration sweep overlap for this buffer (zero allocations)
         let sweepLength = activeSweepLength
         var sweepStartOffset: Int = 0
@@ -480,12 +573,23 @@ public final class CrossoverDSP: @unchecked Sendable {
         // while allowing sweeps to bypass Master-side mutes (`speakerMuted`, `masterMuted`),
         // crossover role filtering, and `gainDb`.
         let allowSweep = !activeLocalMuted
+        let allowChime = !activeLocalMuted && !calibrationBypass
         let sweepPtr = sweepBufferPointer(forSlot: activeSweepSlot)
         let sweepGain = activeSweepGainLinear
         let sampleRate = activeSampleRate
         let clickPhaseStep = 2.0 * Double.pi * Self.clickFrequencyHz / sampleRate
         let hannDenom = Double(max(1, clickLengthSamples - 1))
         let hannStep = 2.0 * Double.pi / hannDenom
+        let chimePhaseStep1 = 2.0 * Double.pi * Self.chimeTone1FrequencyHz / sampleRate
+        let chimePhaseStep2 = 2.0 * Double.pi * Self.chimeTone2FrequencyHz / sampleRate
+        let chimeHannStep1 = 2.0 * Double.pi / Double(max(1, chimeTone1Samples - 1))
+        let chimeHannStep2 = 2.0 * Double.pi / Double(max(1, chimeTone2Samples - 1))
+        let bassAlpha = meterBassAlpha
+
+        var sumSqL: Double = 0.0
+        var sumSqR: Double = 0.0
+        var bassSumSq: Double = 0.0
+        var bufPeak: Double = 0.0
 
         for i in 0..<frameCount {
             var outL: Double
@@ -605,16 +709,86 @@ public final class CrossoverDSP: @unchecked Sendable {
                 }
             }
 
+            // Add synchronous locate chime (two-tone ascending C5 -> G5 harmonic bell).
+            // Bypasses Master-side mutes & crossover so any speaker (even muted or .sub) can be
+            // located, while strictly honoring localMuted and skipping during calibration bypass.
+            if chimeActiveInThisBuffer && allowChime {
+                let k = i - chimeStartOffset
+                if k >= 0 && k < chimeTotalSamples {
+                    let chimeSample: Double
+                    if k < chimeTone1Samples {
+                        let kd = Double(k)
+                        let env = 0.5 * (1.0 - cos(chimeHannStep1 * kd))
+                        let phase = chimePhaseStep1 * kd
+                        chimeSample = Self.chimeAmplitude * env
+                            * (sin(phase) + Self.chimeSecondHarmonicGain * sin(2.0 * phase))
+                    } else {
+                        let k2 = Double(k - chimeTone1Samples)
+                        let env = 0.5 * (1.0 - cos(chimeHannStep2 * k2))
+                        let phase = chimePhaseStep2 * k2
+                        chimeSample = Self.chimeAmplitude * env
+                            * (sin(phase) + Self.chimeSecondHarmonicGain * sin(2.0 * phase))
+                    }
+                    outL += chimeSample
+                    outR += chimeSample
+                }
+            }
+
             // Soft-knee peak limiter & NaN/Inf clamp
-            left[i] = Self.softLimit(outL)
-            right[i] = Self.softLimit(outR)
+            let limitedL = Self.softLimit(outL)
+            let limitedR = Self.softLimit(outR)
+            left[i] = limitedL
+            right[i] = limitedR
+
+            // RT-safe RMS, peak, and ~160 Hz bass energy accumulation
+            let mL = Double(limitedL)
+            let mR = Double(limitedR)
+            sumSqL += mL * mL
+            sumSqR += mR * mR
+            let absSample = max(abs(mL), abs(mR))
+            if absSample > bufPeak {
+                bufPeak = absSample
+            }
+            let monoOut = 0.5 * (mL + mR)
+            meterBassLPState += bassAlpha * (monoOut - meterBassLPState)
+            if !meterBassLPState.isFinite || abs(meterBassLPState) < 1e-25 {
+                meterBassLPState = 0.0
+            }
+            bassSumSq += meterBassLPState * meterBassLPState
         }
 
         if clickActiveInThisBuffer && (clickStartOffset + clickLengthSamples) <= frameCount {
             hasPendingClick = false
         }
+        if chimeActiveInThisBuffer && (chimeStartOffset + chimeTotalSamples) <= frameCount {
+            hasPendingChime = false
+        }
         if sweepActiveInThisBuffer && (sweepStartOffset + sweepLength) <= frameCount {
             hasPendingSweep = false
+        }
+
+        // Smooth level metering and non-blocking publish
+        let invN = 1.0 / Double(frameCount)
+        let rawRmsL = sqrt(sumSqL * invN)
+        let rawRmsR = sqrt(sumSqR * invN)
+        let rawBass = sqrt(bassSumSq * invN)
+
+        meterRmsL = Self.smoothMeter(current: meterRmsL, target: rawRmsL)
+        meterRmsR = Self.smoothMeter(current: meterRmsR, target: rawRmsR)
+        meterBass = Self.smoothMeter(current: meterBass, target: rawBass)
+        meterPeak = Self.smoothMeter(current: meterPeak, target: bufPeak)
+
+        let levelSnapshot = AudioLevelSnapshot(
+            rmsLeft: Float(meterRmsL),
+            rmsRight: Float(meterRmsR),
+            bassEnergy: Float(meterBass),
+            peak: Float(meterPeak)
+        )
+        if os_unfair_lock_trylock(meterLock) {
+            if publishedResetToken == appliedResetToken {
+                publishedLevels = levelSnapshot
+            }
+            os_unfair_lock_unlock(meterLock)
         }
 
         hasProcessedFirstBuffer = true
@@ -626,7 +800,9 @@ public final class CrossoverDSP: @unchecked Sendable {
         if snapshot.resetToken != appliedResetToken {
             appliedResetToken = snapshot.resetToken
             resetFilters()
+            resetMeterState()
             hasPendingClick = false
+            hasPendingChime = false
             hasPendingSweep = false
             hasProcessedFirstBuffer = false
             currentGain = targetGain
@@ -644,6 +820,12 @@ public final class CrossoverDSP: @unchecked Sendable {
             appliedClickToken = snapshot.clickToken
             hasPendingClick = snapshot.hasScheduledClick
             pendingClickServerTimeNs = snapshot.scheduledClickServerTimeNs
+        }
+
+        if snapshot.chimeToken != appliedChimeToken {
+            appliedChimeToken = snapshot.chimeToken
+            hasPendingChime = snapshot.hasScheduledChime
+            pendingChimeServerTimeNs = snapshot.scheduledChimeServerTimeNs
         }
 
         if snapshot.sweepToken != appliedSweepToken {
@@ -666,6 +848,10 @@ public final class CrossoverDSP: @unchecked Sendable {
             let newCrossoverHz = snapshot.crossoverHz
 
             activeSampleRate = snapshot.sampleRate
+            if sampleRateChanged {
+                meterBassAlpha = Self.computeBassMeterAlpha(sampleRate: activeSampleRate)
+                meterBassLPState = 0.0
+            }
             activeRole = snapshot.role
             activeHpfEnabled = snapshot.hpfEnabled
             activeCalibrationBypass = snapshot.calibrationBypassActive
@@ -762,6 +948,27 @@ public final class CrossoverDSP: @unchecked Sendable {
         lpfR.reset()
         hpfL.reset()
         hpfR.reset()
+    }
+
+    private func resetMeterState() {
+        meterBassLPState = 0.0
+        meterRmsL = 0.0
+        meterRmsR = 0.0
+        meterBass = 0.0
+        meterPeak = 0.0
+    }
+
+    private static func computeBassMeterAlpha(sampleRate: Double) -> Double {
+        let validSR = (sampleRate.isFinite && sampleRate > 0.0) ? sampleRate : AudioConstants.sampleRate
+        return 1.0 - exp(-2.0 * Double.pi * meterBassCutoffHz / validSR)
+    }
+
+    @inline(__always)
+    private static func smoothMeter(current: Double, target: Double) -> Double {
+        let clampedTarget = target.isFinite ? min(max(target, 0.0), 1.0) : 0.0
+        let coeff = clampedTarget >= current ? meterAttackCoeff : meterReleaseCoeff
+        let next = current + coeff * (clampedTarget - current)
+        return next < 1e-6 ? 0.0 : min(max(next, 0.0), 1.0)
     }
 
     /// Soft-knee peak limiter above `0.891` (-1 dBFS) with NaN/Inf safety clamp.

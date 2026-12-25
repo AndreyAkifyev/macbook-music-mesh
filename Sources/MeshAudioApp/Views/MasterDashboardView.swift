@@ -12,6 +12,7 @@ struct MasterDashboardView: View {
     @State private var showClickPulse: Bool = false
     @State private var clickFeedbackToken: UInt64 = 0
     @State private var showDiagnostics: Bool = false
+    @State private var isWindowVisible: Bool = true
 
     var body: some View {
         VStack(spacing: 0) {
@@ -61,6 +62,36 @@ struct MasterDashboardView: View {
                         }
                     }
 
+                    if coordinator.nowPlayingSyncEnabled {
+                        nowPlayingCard
+                    }
+
+                    SpatialStageView(
+                        mode: .interactive,
+                        snapshot: coordinator.stageLayoutSnapshot,
+                        telemetryStore: coordinator.telemetryStore,
+                        highlightedNodeId: coordinator.highlightedStageNodeId,
+                        highlightToken: coordinator.stageHighlightToken,
+                        isWindowVisible: isWindowVisible,
+                        isAudioActive: coordinator.isMasterRunning && !coordinator.masterMuted && !coordinator.isCalibrating,
+                        isCalibrating: coordinator.isCalibrating,
+                        canTestClick: coordinator.isMasterRunning && !coordinator.isCalibrating,
+                        audioLevelProvider: { coordinator.sampleCurrentAudioLevels() },
+                        onDragNode: { peerId, point, isFinished in
+                            coordinator.moveStageNode(peerId: peerId, to: point, isFinished: isFinished)
+                        },
+                        onPingNode: { peerId in
+                            coordinator.pingSpeaker(peerId: peerId)
+                        },
+                        onResetPositions: {
+                            coordinator.resetStagePositions()
+                        },
+                        onTestClick: {
+                            coordinator.triggerTestClick()
+                            triggerClickVisualFeedback()
+                        }
+                    )
+
                     quickControlsCard
 
                     if shouldShowCalibrationResultsCard {
@@ -74,6 +105,7 @@ struct MasterDashboardView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .trackWindowVisibility($isWindowVisible)
         .sheet(isPresented: $showDiagnostics) {
             DiagnosticsView(
                 coordinator: coordinator,
@@ -162,6 +194,51 @@ struct MasterDashboardView: View {
             return "Мастер активен"
         }
         return coordinator.isMasterStarting ? "Запуск мастера…" : "Мастер не запущен"
+    }
+
+    // MARK: - Now Playing Strip
+
+    @ViewBuilder
+    private var nowPlayingCard: some View {
+        if let track = coordinator.masterNowPlaying {
+            MasterNowPlayingStripView(
+                track: track,
+                artworkData: coordinator.masterNowPlayingArtwork,
+                isWindowVisible: isWindowVisible,
+                isAudioActive: coordinator.isMasterRunning && !coordinator.masterMuted && track.isPlaying,
+                audioLevelProvider: { coordinator.sampleCurrentAudioLevels() }
+            )
+        } else if coordinator.isMasterRunning {
+            HStack(spacing: 8) {
+                Image(systemName: "music.note")
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.secondary)
+                Text("Сейчас играет: ожидание музыки (Spotify / Яндекс Музыка)…")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Button {
+                    coordinator.setNowPlayingSyncEnabled(false)
+                } label: {
+                    Image(systemName: "eye.slash")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundColor(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Скрыть и отключить трансляцию текущего трека на колонки")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color(nsColor: .controlBackgroundColor))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+            )
+        }
     }
 
     // MARK: - Quick Controls Card
@@ -256,6 +333,26 @@ struct MasterDashboardView: View {
                     .pickerStyle(.segmented)
                     .frame(maxWidth: 380)
                     .disabled(coordinator.isCalibrating)
+                }
+
+                HStack(spacing: 10) {
+                    Toggle(
+                        "Транслировать трек",
+                        isOn: Binding(
+                            get: { coordinator.nowPlayingSyncEnabled },
+                            set: { coordinator.setNowPlayingSyncEnabled($0) }
+                        )
+                    )
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .help("Определять текущий трек (Spotify, Яндекс Музыка, Apple Music) и передавать обложку на колонки")
+
+                    Spacer(minLength: 4)
+
+                    Text("Spotify · Яндекс Музыка · Apple Music")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
                 }
             }
 
@@ -866,7 +963,12 @@ struct MasterDashboardView: View {
                 crossoverHz: coordinator.crossoverHz,
                 isLocalMaster: true,
                 isBroadcastOnlyMaster: coordinator.masterBroadcastOnly,
+                isHighlighted: coordinator.highlightedStageNodeId == coordinator.localIdentity.id,
+                canPing: coordinator.isMasterRunning && !coordinator.isCalibrating,
                 telemetryStore: nil,
+                onPing: {
+                    coordinator.pingSpeaker(peerId: coordinator.localIdentity.id)
+                },
                 onUpdate: { transform in
                     coordinator.updateSpeakerConfig(for: coordinator.localIdentity.id, transform: transform)
                 }
@@ -905,7 +1007,12 @@ struct MasterDashboardView: View {
                         crossoverHz: coordinator.crossoverHz,
                         isLocalMaster: false,
                         isBroadcastOnlyMaster: false,
+                        isHighlighted: coordinator.highlightedStageNodeId == peer.id,
+                        canPing: coordinator.isMasterRunning && !coordinator.isCalibrating,
                         telemetryStore: coordinator.telemetryStore,
+                        onPing: {
+                            coordinator.pingSpeaker(peerId: peer.id)
+                        },
                         onUpdate: { transform in
                             coordinator.updateSpeakerConfig(for: peer.id, transform: transform)
                         }
@@ -1002,6 +1109,162 @@ struct MasterDashboardView: View {
     }
 }
 
+// MARK: - MasterNowPlayingStripView
+
+/// Compact translucent Now Playing bar tinted with the active track's album-art accent palette.
+///
+/// Decodes `NSImage(data:)` only when `artworkData` changes so scrolling or unrelated state
+/// updates never re-decode JPEG artwork bytes.
+private struct MasterNowPlayingStripView: View {
+    let track: NowPlayingInfo
+    let artworkData: Data?
+    let isWindowVisible: Bool
+    let isAudioActive: Bool
+    let audioLevelProvider: () -> AudioLevelSnapshot
+
+    @State private var decodedArtwork: NSImage? = nil
+    @State private var lastDecodedArtworkData: Data? = nil
+    @State private var hasDecodedOnce: Bool = false
+
+    private var primaryColor: Color {
+        Color.fromRGB(track.accentPrimaryRGB, fallback: .accentColor)
+    }
+
+    private var secondaryColor: Color {
+        Color.fromRGB(track.accentSecondaryRGB, fallback: MeshVisualTheme.subAccent)
+    }
+
+    private var subtitleText: String {
+        let parts = [track.artist, track.album]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            artworkTile
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(track.title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(.primary)
+                    .lineLimit(1)
+
+                if !subtitleText.isEmpty {
+                    Text(subtitleText)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 6)
+
+            HStack(spacing: 8) {
+                if !track.sourceApp.isEmpty {
+                    Text(track.sourceApp)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundColor(primaryColor)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(
+                            Capsule()
+                                .fill(primaryColor.opacity(0.14))
+                        )
+                        .overlay(
+                            Capsule()
+                                .stroke(primaryColor.opacity(0.28), lineWidth: 0.75)
+                        )
+                        .fixedSize()
+                }
+
+                MiniEqualizerBars(
+                    isAnimating: isWindowVisible && isAudioActive,
+                    accentColor: primaryColor,
+                    audioLevelProvider: audioLevelProvider
+                )
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(
+            ZStack {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color(nsColor: .controlBackgroundColor))
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                primaryColor.opacity(0.16),
+                                secondaryColor.opacity(0.08),
+                                Color.clear
+                            ],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                    )
+            }
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(primaryColor.opacity(0.26), lineWidth: 1)
+        )
+        .onAppear {
+            updateDecodedArtwork(from: artworkData)
+        }
+        .onChange(of: artworkData) { newData in
+            updateDecodedArtwork(from: newData)
+        }
+    }
+
+    @ViewBuilder
+    private var artworkTile: some View {
+        if let decodedArtwork {
+            Image(nsImage: decodedArtwork)
+                .resizable()
+                .aspectRatio(contentMode: .fill)
+                .frame(width: 44, height: 44)
+                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .stroke(Color.primary.opacity(0.12), lineWidth: 0.75)
+                )
+        } else {
+            ZStack {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                primaryColor.opacity(0.85),
+                                secondaryColor.opacity(0.75)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                Image(systemName: "music.note")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundColor(.white)
+            }
+            .frame(width: 44, height: 44)
+        }
+    }
+
+    private func updateDecodedArtwork(from data: Data?) {
+        if hasDecodedOnce && lastDecodedArtworkData == data {
+            return
+        }
+        hasDecodedOnce = true
+        lastDecodedArtworkData = data
+        guard let data, !data.isEmpty else {
+            decodedArtwork = nil
+            return
+        }
+        decodedArtwork = NSImage(data: data)
+    }
+}
+
 // MARK: - SpeakerRowCard
 
 private struct SpeakerRowCard: View {
@@ -1010,9 +1273,12 @@ private struct SpeakerRowCard: View {
     let crossoverHz: Double
     let isLocalMaster: Bool
     let isBroadcastOnlyMaster: Bool
+    let isHighlighted: Bool
+    let canPing: Bool
     /// Non-observed reference passed down strictly to leaf telemetry badges so
     /// `SpeakerRowCard` and its sliders never re-layout on 1 Hz telemetry ticks.
     let telemetryStore: TelemetryStore?
+    let onPing: () -> Void
     let onUpdate: ((inout SpeakerConfig) -> Void) -> Void
 
     private var shortDeviceBadge: String {
@@ -1030,13 +1296,17 @@ private struct SpeakerRowCard: View {
         isBroadcastOnlyMaster || config.muted
     }
 
+    private var roleAccentColor: Color {
+        config.role.accentColor
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            // Top Row: Identity, Badges, Isolated Telemetry Health, Mute Button
+            // Top Row: Identity, Role Accent Pill, Badges, Isolated Telemetry Health, Locate & Mute Buttons
             HStack(spacing: 8) {
                 Image(systemName: "laptopcomputer")
                     .font(.system(size: 16, weight: .medium))
-                    .foregroundColor(isEffectivelySilent ? .secondary : .accentColor)
+                    .foregroundColor(isEffectivelySilent ? .secondary : roleAccentColor)
 
                 Text(peer.name)
                     .font(.subheadline.weight(.semibold))
@@ -1047,6 +1317,21 @@ private struct SpeakerRowCard: View {
                     bg: peer.deviceClass == .macBookPro ? Color.purple.opacity(0.16) : Color.blue.opacity(0.14),
                     fg: peer.deviceClass == .macBookPro ? .purple : .blue
                 )
+
+                if !isBroadcastOnlyMaster {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(roleAccentColor)
+                            .frame(width: 6, height: 6)
+                        Text(config.role.shortName)
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(roleAccentColor.opacity(0.15)))
+                    .foregroundColor(roleAccentColor)
+                    .fixedSize()
+                }
 
                 if isLocalMaster {
                     pillBadge("Этот Mac", bg: Color.accentColor.opacity(0.14), fg: .accentColor)
@@ -1063,6 +1348,19 @@ private struct SpeakerRowCard: View {
                 if let telemetryStore {
                     PeerTelemetryBadgeView(peerId: peer.id, telemetryStore: telemetryStore)
                 }
+
+                Button {
+                    onPing()
+                } label: {
+                    Image(systemName: "dot.radiowaves.left.and.right")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(isHighlighted ? roleAccentColor : .primary)
+                        .frame(width: 24, height: 22)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(!canPing)
+                .help("Подать мягкий звуковой сигнал и подсветить этот MacBook")
 
                 Button {
                     onUpdate { $0.muted.toggle() }
@@ -1195,11 +1493,15 @@ private struct SpeakerRowCard: View {
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .stroke(
-                    isLocalMaster ? Color.accentColor.opacity(0.25) : Color.primary.opacity(0.08),
-                    lineWidth: 1
+                    isHighlighted
+                        ? roleAccentColor.opacity(0.85)
+                        : (isLocalMaster ? roleAccentColor.opacity(0.32) : Color.primary.opacity(0.08)),
+                    lineWidth: isHighlighted ? 1.8 : 1
                 )
         )
+        .shadow(color: isHighlighted ? roleAccentColor.opacity(0.22) : .clear, radius: 8, x: 0, y: 2)
         .opacity(isBroadcastOnlyMaster ? 0.72 : 1.0)
+        .animation(.easeOut(duration: 0.18), value: isHighlighted)
     }
 
     private func pillBadge(_ text: String, bg: Color, fg: Color) -> some View {
@@ -1209,6 +1511,7 @@ private struct SpeakerRowCard: View {
             .padding(.vertical, 2)
             .background(Capsule().fill(bg))
             .foregroundColor(fg)
+            .fixedSize()
     }
 
     private func formatDb(_ value: Double) -> String {
@@ -1241,6 +1544,7 @@ private struct PeerLocalMutedBadgeView: View {
                 .padding(.vertical, 2)
                 .background(Capsule().fill(Color.orange.opacity(0.16)))
                 .foregroundColor(.orange)
+                .fixedSize()
         }
     }
 }
